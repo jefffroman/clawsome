@@ -536,7 +536,7 @@ def test_substantive_separates_annotation_from_content():
     # The case that must not regress: a supersession records WHY a fact
     # changed, in a comment, alongside the fact.
     assert sub("<!-- superseded: was 192.168.1.0/24, changed by the fibre "
-               "cutover -->\n- **Network topology:** 10.10.11.0/24")
+               "cutover -->\n- **Network topology:** 192.168.50.0/24")
 
 
 async def test_an_annotation_only_chunk_is_never_a_candidate(tmp_path):
@@ -581,11 +581,11 @@ async def test_a_leading_heading_becomes_the_section_name(tmp_path):
     ws = tmp_path / "ws"
     _write_store(ws)
     (ws / "memory" / "2026-06-04.md").write_text(
-        "### Roku play.py Workflow\n- blind navigation is the right approach.\n")
+        "### Remote Control Workflow\n- blind navigation is the right approach.\n")
     idx = await _index(ws)
     row = next(c for c in idx._keyword_index()["corpus"]
                if c["id"].endswith("2026-06-04.md:0"))
-    assert row["section"] == "Roku play.py Workflow"
+    assert row["section"] == "Remote Control Workflow"
     assert row["text"] == "- blind navigation is the right approach."
     assert row["traversal_only"] is False
 

@@ -45,6 +45,15 @@ class InboundMessage:
     # turn (see Agent._process_batch); every other inbound waits for the
     # drainer and becomes its own conversational turn.
     is_subagent_completion: bool = False
+    # True for a report from a local service (claw.ingress /event). It may be
+    # delivered into a person's conversation on their channel, but it is not
+    # them speaking: the decision gate never answers it.
+    is_event: bool = False
+    # True for a synthetic trigger that is its own independent event (a cron
+    # fire, an email arrival): the turn loads no history and keeps no
+    # transcript of its own; its delivered reply is mirrored into the peer's
+    # human-facing session instead (Agent._mirror_synthetic_reply).
+    stateless: bool = False
 
     def __post_init__(self) -> None:
         # Default the session key to the legacy per-(channel, peer) form so

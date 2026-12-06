@@ -53,6 +53,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from claw.activity import ACTIVITY
 from claw.config import SubagentsConfig
 # Re-exported: the completion formatting + spool helpers moved to
 # claw.sink (ParentSink owns them now). Kept importable here because
@@ -209,10 +210,10 @@ class SubagentSpawner:
             parent_task_id=current_task_id.get(),
         )
         self.tasks[task_id] = ct
-        ct.aio_task = asyncio.create_task(
+        ct.aio_task = ACTIVITY.track_task(asyncio.create_task(
             self._run_subagent(parent, ct),
             name=f"subagent-{task_id}",
-        )
+        ), "subagent", parent.id, f"{persona_key} {task_id}")
         log.info(
             "[%s] spawning subagent task_id=%s persona=%s depth=%d model=%s",
             parent.id, task_id, persona_key, depth, persona_cfg.model,

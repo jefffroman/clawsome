@@ -45,36 +45,59 @@ it plays; a `say` alone at the start is an opening, at the end a sign-off.
   introduces the record, and nothing can be queued inside its running order.
   Where links belong around a record is taste, left to the agent's skill.
   Entries take handles, never free text, so an entry cannot mis-resolve.
-- **All or nothing.** Every handle resolves and every clip renders before the
-  first entry is queued; one failure queues nothing, because the words assert
-  what plays next.
+- **Checked whole, played progressively.** Everything that could make a set
+  *wrong* — a handle that does not resolve, two links with no music between
+  them, too many links, an unknown voice — refuses the whole set before
+  anything renders, because the words assert what plays next. Rendering is the
+  slow part, so only what stands before the first music (at most one link) is
+  rendered before playback starts; each later link renders while the music
+  plays and is appended ahead of its music. A link that cannot be rendered is
+  left out and its music plays anyway — a missing sentence is never a wrong
+  one — and `music_status` says which.
+- **The set owns its queue, or stops.** Before each append the queue must still
+  end with what the set last put there. If it was stopped, replaced or appended
+  to by anyone else, the remaining links are dropped rather than landing in
+  someone else's queue.
 - **`minutes` is checked before rendering**, within 10%, so a set of the wrong
   length costs milliseconds rather than a synthesis.
+- **Voices are names on the TTS server.** `voice` picks one from `dj.voices`
+  (offered to the agent with their descriptions); omitted, `dj.voice`. How a
+  voice sounds — speaker, pace, respellings — is the server's profile.
 - **Appending drops a trailing sign-off** — unless it is being spoken — so a
   goodbye never lands mid-evening. `music_status` reports what is next and what
   the queue ends with, and recognises a link as a link.
 - **`target_lufs` sets the voice level; links then play at unity.** Measured on
   the finished clip in the library's format: a louder link is cut to it, a
   quieter one raised toward it only as far as `max_true_peak_dbfs` allows — the
-  music's own rule, no limiter. It also evens out Piper's render-to-render
-  spread. Unset, a link keeps the flat render's level (~-20 LUFS). Independent
+  music's own rule, no limiter. It also evens out the render-to-render
+  spread. Unset, a link keeps the flat render's level (typically -19 to -24 LUFS). Independent
   of `loudness.target_lufs` and of `normalize` — choose it against where your
   music actually plays, which with normalisation on is near
   `loudness.target_lufs`.
 - **`drive` shapes the voice, never its level.** Saturation adds loudness as
   well as density. With `target_lufs` set, the target pins the level anyway;
-  without it, each saturated link is measured against the same Piper render
-  flat and the difference is cut back off (never boosted): within 0.2 LU of
-  flat, with more peak headroom. A ladder of drives therefore compares only
-  timbre. Piper samples noise — two renders of one line differ by up to
-  ~0.7 LU — so compare on one render.
+  without it, each saturated link is measured against the same render flat
+  and the difference is cut back off (never boosted): within 0.2 LU of flat,
+  with more peak headroom. A ladder of drives therefore compares only timbre.
+  TTS engines sample — two renders of one line differ by up to ~0.7 LU — so
+  compare on one render.
 
-`dj:` keys: `enabled`, `piper_binary`, `voice_model`, `render_dir`,
-`length_scale`, `sentence_silence`, `drive` (1.0 = off; timbre only),
+`dj:` keys: `enabled`, `tts_uri` (a Wyoming TTS server — required),
+`voice` (the default), `voices` (name: description, the menu offered to the
+agent), `render_dir`, `render_timeout_s`, `drive` (1.0 = off; timbre only),
 `target_lufs` (null = the render's own level), `max_true_peak_dbfs`,
-`pad_ms`, `sample_rate`, `channels`, `max_links`, `keep_hours`. Rendering uses
-the Piper CLI, so the DJ's voice and speaking rate are independent of any live
-TTS daemon; one process per run sheet (model load dominates).
+`pad_ms`, `sample_rate`, `channels`, `max_links`, `keep_hours`. Each link is
+one Wyoming `synthesize` request, so any Wyoming TTS server works; the voice
+names are whatever that server calls its voices (see [Voice](voice.md)).
+
+`render_timeout_s` bounds the **opening** link, the one playback waits on.
+Every later link renders while the set's earlier music plays, so its timeout is
+that music's running time (summed from the tracks' durations when the set
+starts, less a few seconds), never less than `render_timeout_s`. When something
+else holds the GPU, TTS can run at several times real time, and a flat 60 s per
+link dropped links that still had minutes of music ahead of them. A pause makes
+the figure early, and music already queued ahead of an appended set makes it
+conservative; both are safe, and the floor still applies.
 
 ### Search and candidates — opposite contracts on purpose
 
@@ -102,11 +125,12 @@ records.
 **`music_candidates` filters on purpose, and counts what it filtered.** It
 offers a pool about `pool_factor`× the requested length, leaving out recent
 plays, interludes and `exclude_genres`, and its reply says how many of each.
-The pool is taken from the top of an **interleave** — round-robin across
-artists, then across each artist's records, never-queued tracks first — so any
-prefix is as varied as the request allows: a broad genre yields one track each
-from many artists, a single artist is spread across their records, and no
-per-artist cap needs tuning. Choosing from the pool is left to the agent: the
+The pool is a **uniform random sample** of what is eligible, listed in the order
+drawn: each artist turns up in about its share of what the request matched, and
+asking twice gives a different pool. Nothing is ranked or balanced. Each line
+says when its track, its record and its artist were last queued — the latter two
+read across the whole play history, since the crate has already dropped what
+played today. Choosing from the pool is left to the agent: the
 catalogue knows what exists, how long it is, and when it last played, but not
 what suits an evening.
 
@@ -152,6 +176,63 @@ captures the current default before connecting and restores it afterwards.
 A speaker that cannot be woken produces a refusal naming it and why. Playback
 never falls back to a different output: audio arriving in a room nobody asked
 about is worse than audio not arriving.
+
+### The `hls` output — a set for a player somewhere else
+
+An output with `kind: hls` is not a speaker. A play or DJ set sent there is
+rendered on the gateway host into an HLS stream (`music.hls`), served by the
+ingress under `/hls/<id>/` with a small player page, and listened to on another
+device — a phone, over a private network — from the link the tool's reply
+carries.
+
+**Why HLS, rendered here.** The alternative was to stream to the remote
+player's own queue, entry by entry. Rendering one stream instead keeps every
+property the local path has: the joins are gapless, the loudness policy
+(normalisation, one gain per whole record) is applied, and DJ links sit at
+their own level — because all of it is baked into the audio rather than left
+to a player that knows none of it. HLS is what a phone browser plays natively
+(or through a small vendored library), keeps playing with the screen off, and
+reaches through the lock screen, a headset or a car via the Media Session API.
+
+**One encoder per set, fed continuous PCM.** Each queue entry is decoded at its
+gain (`entry_gains`, the same function `Player.play` uses, so the two paths
+cannot disagree) and its samples copied into a single `ffmpeg` encoder's stdin.
+One encode means no priming gap at a join; a segue plays exactly as on the
+record. The encoder writes an `EVENT` playlist that grows as entries are fed.
+Feeding runs far faster than real time, so a set is normally complete within
+seconds; the slow step is a DJ link rendering, during which the playlist stops
+growing and the player plays from its buffer. Beside the playlist,
+`manifest.json` says what is where — `start_s` is computed from PCM bytes, so
+it is exact — which the page uses for its now-playing line and next/previous,
+and `music_status` for what is on and roughly how long is left.
+
+**The gateway never commands the player.** The player's own controls run the
+set. The page sends a position beacon every few seconds while playing, and
+that is the only thing the gateway knows about the listener. It uses it for
+two things: reporting time left, and deciding when to **close** a set — write
+`#EXT-X-ENDLIST` — so it plays out instead of stalling at a live edge. A set is
+closed once everything is fed and the listener is within `close_margin_s` of
+its end, or nobody has been heard from for `idle_close_s`; until then an
+`append` joins it under the same link. After that, an append starts a new set
+and its reply says so. Transport and volume tools stay with the local speakers
+by design: the remote device has controls of its own, and it is the only one
+that knows what its listener is doing.
+
+**An unnamed output follows the music.** With no output named, a play goes
+where music is playing now (a speaker neither idle nor paused, or a remote
+player with a fresh, unpaused beacon). If both are, it goes to this session's
+last-used output; if neither, to the session's last-used, else the default.
+An `hls` output can never be the default.
+
+**Lifecycle.** Only the *feeding* is in-flight work, so a restart waits for a
+set to finish rendering but never for someone to finish listening. At boot,
+sets a previous process left open are ended and reloaded as closed sets, so a
+beacon from a phone still playing one still lands. Sets older than `keep_days`
+are removed at boot, daily, and whenever a new set starts; removing a set's
+directory is also what takes down its page. Set ids are unguessable and every served path is
+matched against a strict pattern first; like the rest of the ingress, it is
+meant for a private network only. A set that fails partway is reported to the
+conversation that asked for it, as an event turn.
 
 ### Loudness — aim at the mode, cut freely, boost only into headroom
 
@@ -242,3 +323,68 @@ whose size, mtime and measure version all match is never opened, so a re-sweep
 of a large library costs seconds. See
 [Extending](extending.md#curation-must-outlive-what-produced-it) for the write
 rules, which are the part worth copying.
+
+### `music_add` — a finished download into the library
+
+`music_add(handle="st:…", artist, album, title?, merge?, new_artist?)` takes a
+staged download (a directory under `music.staging_dir`, from the Soulseek daemon
+or anything else that drops audio there) into the library and catalogues it.
+
+- **The destination path is catalogue data** — artist and album come from the
+  tree, not the tags — so the agent chooses them. Files are named
+  `NN - Title.ext` (`D-NN` for multi-disc sets) from each file's tags, every
+  component sanitised; tags come from strangers and only ever *propose* names.
+- **Refuses rather than guesses:** never overwrites a file; refuses an album that
+  already exists unless `merge=true` (filling in missing tracks), so a deluxe
+  edition cannot silently fuse into the original; refuses an artist that nearly
+  matches an existing one and names it (pass that name, or `new_artist=true`);
+  never invents a ` (2)` suffix.
+- **Copies** directly, or through `music.add_command` for a library the gateway's
+  user cannot write. Then ingests each file and writes an **`added`** entry to the
+  curation log with its provenance (source, peer, folder, `st:` handle).
+- **Clears the staged copy** once every file is in and catalogued, so staging only
+  ever holds what has not been added; a partial add keeps it.
+
+`music_history(added_since_hours=N)` lists the records added in the last N hours,
+one line each with where they came from — the natural start of a nightly
+curation pass.
+
+## Soulseek
+
+Four tools, a thin client of a separate daemon (see
+[Setup](setup.md#a-soulseek-daemon)). The prefix says *where* a tool acts:
+`soulseek_*` touches the network, `music_*` the library already owned.
+
+- **`soulseek_search(query)`** — results are one peer's folder (an album, as that
+  peer keeps it) or a single file. A result's handle (`dl:…`) stands for every file
+  listed under it; each file has its own (`dl:…#n`), printed in full. Only files
+  that matched the search are in a result. Results whose peer advertises a lossy
+  bitrate under the quality bar are hidden and counted. Order: free upload slot,
+  then turns waited (queue ÷ the peer's upload slots, where known), then speed.
+  The reply also lists what the library already holds that matches —
+  information, not a reason to skip a different edition.
+- **`soulseek_download(handles, cancel?)`** — a result's handle downloads the
+  whole result; file handles download just those files (several of one result
+  are one download). Never stitched from several peers. Returns at once; when it
+  finishes or fails, a **notification comes back to this conversation** — the
+  instructions for each outcome come with it (configured per event kind in
+  `sources:`), not in the tool's reply, which may be long gone by then.
+  With `cancel=true` it takes a download wherever it is: one in progress stops
+  and its partial files are deleted; one that finished has its staged copy
+  discarded (by its `dl:` or its `st:` handle). An added download cannot be
+  cancelled.
+- **`soulseek_status()`** — the state *now*: connection, shares, uploads (and how
+  many ended in the last 24 hours), downloads in progress (with the peer's queue
+  position), and **what needs attention** — only what is stuck: a staged copy
+  nobody added or discarded (saying whether its report was delivered), a report
+  that never reached the gateway, the session being down or kicked, a server
+  admin message. Never history: a download's outcome was already reported to the
+  conversation that asked for it, so listing finished downloads here would only
+  repeat it — and, as a present-tense line, could contradict what happened since.
+  Read-only.
+- **`soulseek_history(hours?)`** — the record: downloads and uploads that ended
+  in the last N hours (default 24), each download with where its staged copy is
+  now (waiting, added, discarded, expired). Read-only.
+- **`soulseek_wishlist(action, query?, id?)`** — saved searches the daemon runs in
+  rotation; each new match is reported back to the conversation that added the
+  wish.

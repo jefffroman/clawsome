@@ -73,7 +73,11 @@ AUDIO_EXTS = frozenset(
 # The disc prefix must be followed by an explicit separator. Letting it be
 # optional-and-bare makes `10 - The Chase` parse as disc 1, track 0 — the greedy
 # read is always available, and it is always wrong.
-_TRACK_PREFIX = re.compile(r"^\s*(?:\d{1,2}\s*[-_]\s*)?(\d{1,3})\s*[-._)]*\s+(?=\S)")
+#
+# And that separator must be tight against both numbers, as in `1-01`. Allowing
+# spaces round it made `01 - 40 Day Dream` disc 1, track 40, so every title that
+# begins with a number sorted to the wrong place in its album.
+_TRACK_PREFIX = re.compile(r"^\s*(?:\d{1,2}[-_])?(\d{1,3})\s*[-._)]*\s+(?=\S)")
 
 _NONWORD = re.compile(r"[^\w\s]+")
 
@@ -709,6 +713,40 @@ def album_gain_db(tracks: Sequence[Track], ld: LoudnessConfig) -> float:
     return gain_db(10 * math.log10(num / den), peak, ld)
 
 
+def entry_gains(
+    entries: Sequence[Any],
+    ld: LoudnessConfig,
+    *,
+    album_gain: bool = False,
+    gains: Sequence[float | None] | None = None,
+) -> list[float]:
+    """The dB gain each queue entry plays at — the one rule every renderer uses.
+
+    Shared by mpv (``Player.play``) and the HLS renderer, so a set cannot sound
+    different depending on where it plays. ``entries`` mixes Tracks
+    and spoken links (anything that is not a Track); ``gains`` and
+    ``album_gain`` mean what they mean on :meth:`Player.play`.
+    """
+    music = [t for t in entries if isinstance(t, Track)]
+    one = album_gain_db(music, ld) if (album_gain and ld.normalize and music) else None
+    out: list[float] = []
+    for i, entry in enumerate(entries):
+        if not isinstance(entry, Track):
+            # A spoken link. Unity, deliberately: its level is set when it is
+            # rendered (DjConfig.target_lufs), where the finished clip is
+            # measured and peak-checked. A gain here would bypass both.
+            out.append(0.0)
+        elif gains is not None and gains[i] is not None:
+            out.append(gains[i])
+        elif one is not None:
+            out.append(one)
+        elif ld.normalize:
+            out.append(gain_db(entry.lufs, entry.true_peak_dbfs, ld))
+        else:
+            out.append(0.0)
+    return out
+
+
 def loudness_mode(values: Iterable[float], bandwidth: float = 1.0) -> float | None:
     """The most common loudness in a collection — where ``target_lufs`` belongs.
 
@@ -955,7 +993,7 @@ class Player:
         """The configured output mpv is routed to now, if it is one of ours."""
         (reply,) = await ipc(self.cfg.mpv_socket, [["get_property", "audio-device"]])
         dev = _data(reply)
-        return next((o for o in self.cfg.outputs if o.mpv_device == dev), None)
+        return next((o for o in self.cfg.speakers if o.mpv_device == dev), None)
 
     async def volume_of(self, output: MusicOutput) -> int | None:
         """The output device's own volume, 0–100, or None if it cannot be read
@@ -996,8 +1034,12 @@ class Player:
         append: bool = False,
         album_gain: bool = False,
         gains: Sequence[float | None] | None = None,
-    ) -> None:
+    ) -> int | None:
         """Queue tracks with their loudness gain baked into each entry.
+
+        Returns mpv's playlist entry id for the last entry queued (None if mpv
+        did not report one), which is how a caller that appends later can tell
+        whether the queue is still the one it built (:meth:`tail_id`).
 
         The gain rides on ``loadfile``'s per-file options rather than being set
         on the player, which is what makes per-track normalisation possible with
@@ -1021,33 +1063,27 @@ class Player:
         per-file option, so the never-past-the-peak rule is enforced in
         :func:`gain_db`, not by mpv.
         """
-        ld = self.cfg.loudness
-        music = [t for t in tracks if isinstance(t, Track)]
-        one = album_gain_db(music, ld) if (album_gain and ld.normalize and music) else None
         cmds: list[list[Any]] = []
         if append:
             cmds.extend(await self._drop_trailing_signoff())
-        for i, track in enumerate(tracks):
+        levels = entry_gains(tracks, self.cfg.loudness, album_gain=album_gain, gains=gains)
+        for i, (track, gain) in enumerate(zip(tracks, levels)):
             mode = "append-play" if (append or i) else "replace"
-            if not isinstance(track, Track):
-                # A spoken link. Unity, deliberately: its level is set when it
-                # is rendered (DjConfig.target_lufs), where the finished clip is
-                # measured and peak-checked. A gain here would bypass both.
-                gain = 0.0
-            elif gains is not None and gains[i] is not None:
-                gain = gains[i]
-            elif one is not None:
-                gain = one
-            elif ld.normalize:
-                gain = gain_db(track.lufs, track.true_peak_dbfs, ld)
-            else:
-                gain = 0.0
             cmds.append(["loadfile", str(track.path), mode, 0, f"volume-gain={gain:.2f}"])
         if not append:
             cmds.append(["set_property", "pause", False])
         # mpv applies commands in order on one connection, so the whole
         # playlist swap is a single exchange and never half-applied.
-        await ipc(self.cfg.mpv_socket, cmds, timeout=max(10.0, len(cmds) * 0.05))
+        replies = await ipc(self.cfg.mpv_socket, cmds, timeout=max(10.0, len(cmds) * 0.05))
+        loads = [r for c, r in zip(cmds, replies) if c[0] == "loadfile"]
+        last = _data(loads[-1], {}) if loads else {}
+        return last.get("playlist_entry_id") if isinstance(last, dict) else None
+
+    async def tail_id(self) -> int | None:
+        """mpv's entry id for the last entry in the queue, None when empty."""
+        (reply,) = await ipc(self.cfg.mpv_socket, [["get_property", "playlist"]])
+        entries = _data(reply, []) or []
+        return entries[-1].get("id") if entries else None
 
     async def _drop_trailing_signoff(self) -> list[list[Any]]:
         """If the queue ends in a spoken link, remove it before appending.
@@ -1138,7 +1174,7 @@ class Player:
         tail = playlist[-1].get("filename") if playlist else None
         now = entry(got.get("path"))
         output = next(
-            (o for o in self.cfg.outputs if o.mpv_device == got.get("audio-device")), None
+            (o for o in self.cfg.speakers if o.mpv_device == got.get("audio-device")), None
         )
         return {
             **got,
@@ -1165,52 +1201,6 @@ def render_skip(res: dict[str, Any]) -> str:
 
 
 # --- set candidates ------------------------------------------------------
-
-
-def interleave(
-    tracks: Sequence[Track],
-    last_queued: dict[Path, str],
-    rng: random.Random | None = None,
-) -> list[Track]:
-    """Order tracks so that every prefix is as varied as it can be.
-
-    Round-robin across artists; within an artist, round-robin across their
-    records; within a record, never-queued tracks first, then least recently
-    queued, ties broken at random. Taking the first N of the result therefore
-    gives one track from each of N artists when there are N, spreads a single
-    artist across their records when that is all there is, and only repeats an
-    artist or a record once variety is exhausted — no per-artist or per-album
-    cap to tune.
-
-    Artist order is random, so asking twice offers a different pool.
-    """
-    rng = rng or random.Random()
-    by_artist: dict[str, dict[Any, list[Track]]] = {}
-    for t in tracks:
-        by_artist.setdefault(t.artist, {}).setdefault(t.album_id or t.album, []).append(t)
-
-    def fresh_first(ts: list[Track]) -> list[Track]:
-        keyed = [(last_queued.get(t.path, ""), rng.random(), t) for t in ts]
-        return [t for *_, t in sorted(keyed, key=lambda k: (k[0], k[1]))]
-
-    queues: list[list[Track]] = []
-    for albums in by_artist.values():
-        per_album = [fresh_first(ts) for ts in albums.values()]
-        per_album.sort(key=lambda ts: (last_queued.get(ts[0].path, ""), rng.random()))
-        merged: list[Track] = []
-        while any(per_album):
-            for ts in per_album:
-                if ts:
-                    merged.append(ts.pop(0))
-        queues.append(merged)
-    rng.shuffle(queues)
-
-    out: list[Track] = []
-    while any(queues):
-        for q in queues:
-            if q:
-                out.append(q.pop(0))
-    return out
 
 
 def shuffled(tracks: Sequence[Track]) -> list[Track]:

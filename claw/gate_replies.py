@@ -41,7 +41,8 @@ async def skipping_to(result: Any, ctx: Any, tools: dict[str, Any]) -> str | Non
 
 async def playing_brief(output: Any, ctx: Any, tools: dict[str, Any]) -> str | None:
     """"What's playing?" in one line: "Now playing: <title> by <artist>.",
-    "Paused: …", "Nothing is playing.", or the link between songs. None when
+    "Paused: …", "Nothing is playing locally." (the gateway's own player
+    only, never a remote stream), or the link between songs. None when
     the state cannot be told in a line (loading, player down, uncatalogued)."""
     tool = tools.get("music_status")
     if tool is None or tool.data is None:
@@ -49,7 +50,7 @@ async def playing_brief(output: Any, ctx: Any, tools: dict[str, Any]) -> str | N
     now = await tool.data({})
     state = now.get("state")
     if state == "idle":
-        return "Nothing is playing."
+        return "Nothing is playing locally."
     if state == "link":
         return "Between songs right now — that's the DJ talking."
     track = _track(now)

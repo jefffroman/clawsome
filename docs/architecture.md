@@ -92,8 +92,8 @@ For every inbound message:
    For a single human message on `matrix` or `voice`, a System One decision
    service may pick a configured direct handler — a fixed tool action — which
    then answers instead of the LLM, writing the exchange to the transcript
-   like any turn. Every other outcome (no pick, a low-confidence pick, a
-   service failure, a tool that doesn't report success) continues to step 4
+   like any turn. Every other outcome (no pick, a pick under the bar or
+   vetoed by the message read alone, a service failure, a tool that doesn't report success) continues to step 4
    unchanged. The gate runs before memory retrieval, so a direct answer costs
    none.
 4. **System prompt assembly.** Three sources concatenated:
@@ -290,39 +290,62 @@ Run off the user-reply critical path so latency stays bounded.
   boot; jobs synthesize `InboundMessage(channel="cron", ...)` and reach
   the same `handle_inbound` path as channel messages.
 
-## Voice (HTTP turn endpoint)
+## Ingress (HTTP): voice turns and service events
 
-claw handles voice as a **transport-decoupled turn**, not an audio pipeline. A
-voice client POSTs a transcript to claw's HTTP turn endpoint
-(`claw/voice_http.py`, stood up when `HttpApiConfig.enabled`) and gets the
-agent's reply text back; **claw never touches audio**. Mic capture, wake
-detection, STT, and TTS all live in an **external voice stack** that is one
-client of this endpoint — a self-contained client doing its own STT/TTS is
-another.
+claw has one HTTP server (`claw/ingress.py`, stood up when `HttpApiConfig.enabled`
+and something is configured to call it). It is a registry of **interfaces**, each
+owning its route and its reply path. The caller of either states only who it is
+and what happened; which agent answers, in which session, with which modality, is
+claw's config, never the request's.
 
-- **Wire contract** (`POST <http_bind>/voice/turn`, JSON):
-  `{device_id, endpoint_id?, text}` → `{reply, agent_id}`. The caller identifies
-  the **device**, not an agent.
-- **Device resolution.** claw looks `device_id` up in its `devices:` config to
-  the bound agent and the endpoint, and derives the turn's **modality** from the
-  endpoint's `type` — so the speakable-reply hint is config-driven, not asserted
-  by the caller. An unknown device is rejected.
-- **One shared "home" session.** The dispatched `InboundMessage` carries four
-  identifiers — `channel` (`voice`), `session_key` (`"home"`, so every device
-  folds into one household transcript), `sender_id` (`device_id/endpoint_id`),
-  and `peer_id` (the reply route) — plus `modality` (`voice`), which drives the
-  speakable-reply prompt hint (keyed on modality, never on channel).
-- **Voice-modality steering.** A turn whose resolved `modality == "voice"` gets
-  a system note (`VoiceServiceConfig.modality_hint`) so replies stay brief and
-  speakable and the agent accounts for STT homophones.
-- **Reply routing.** The agent's reply round-trips the normal outbound path: it
-  calls `channel.send(peer_id, text)` on the `HttpReplyChannel` registered under
-  the `"voice"` channel name, which resolves the per-request future the handler
-  is awaiting. The turn otherwise runs the standard agent path (coalescing,
-  memory) unchanged.
+### `POST /voice/turn` — a device's transcript in, the reply out
 
-The external voice stack — its audio transport, server-side wake, STT/TTS, and
-any hardware wire contract — is a separate component, out of scope for this repo.
+claw handles voice as a **transport-decoupled turn**, not an audio pipeline
+(`claw/voice_http.py`); **claw never touches audio**. Mic capture, wake detection,
+STT, and TTS all live in an **external voice stack** that is one client of this
+endpoint — a self-contained client doing its own STT/TTS is another.
+
+- **Wire contract**: `{device_id, endpoint_id?, text}` → `{reply, agent_id}`. The
+  caller identifies the **device**, not an agent; an unknown device is rejected.
+- **Device resolution.** `devices:` maps `device_id` to the bound agent, the
+  endpoint, and the **session** (default `"home"`, so a household's devices fold
+  into one transcript). The turn's **modality** comes from the endpoint's `type`,
+  so the speakable-reply hint is config-driven, not asserted by the caller.
+- **Voice-modality steering.** A turn whose modality is `voice` gets a system note
+  (`VoiceServiceConfig.modality_hint`) so replies stay brief and speakable. It is
+  on with no config; `modality_hint: ""` turns it off.
+- **Reply routing.** The reply goes through `channel.send(peer_id, text)` on the
+  `HttpReplyChannel`, which resolves the per-request future the handler awaits.
+
+The external voice stack — audio transport, wake, STT/TTS, any hardware wire
+contract — is a separate component, out of scope for this repo. What it must do,
+and the full contract, are in [Voice](voice.md).
+
+### `POST /event` — a local service reports what happened
+
+`{source, kind, id, text, reply_to?}` → **202 at once**; the turn runs later.
+
+- **`source`** must be configured (`sources:`), and decides the agent and the
+  fallback session. **`kind`** labels the event and selects that source's
+  **instructions** for it (`sources[].instructions`), which are prepended — the
+  gateway's own words ahead of a report that may quote strangers. **`id`** makes
+  delivery idempotent: a repeat is acknowledged and not re-run, and an event whose
+  enqueue failed is not remembered, so the service's retry still lands.
+- **Back to whoever asked.** When a tool asks a service to do something that will
+  finish later, it passes an opaque **`reply_to`** — the calling conversation's
+  agent, channel, peer and session (`make_reply_to`) — which the service stores and
+  echoes in every event about that request. The ingress then delivers the event
+  into that conversation, exactly as a subagent's completion returns to its
+  spawner; the agent that asked is the one told. None of it is shown to the agent.
+  No `reply_to`, a malformed one, or a channel whose peer cannot outlive a request
+  (voice) → the source's configured session, whose replies go to a
+  **record-only channel** (transcript and log, sent nowhere).
+- **Never a person speaking.** The message is marked `is_event` and opens with the
+  same system-note marker as cron mirrors, so the decision gate never answers it
+  and the agent never mistakes it for the user, even in the user's own channel.
+- **Sessions stay single-channel.** A session pins its reply channel to the first
+  message it sees, so config validation refuses a source and a device that share a
+  session.
 
 ## Where state lives
 
@@ -341,6 +364,8 @@ outside what `claw.yaml` declares.
 - `docs/setup.md` — prerequisites (Ollama, SearXNG, Matrix homeserver),
   Python install, first-boot checklist.
 - `docs/configuration.md` — full key-by-key `claw.yaml` reference.
+- `docs/memory.md` — how memory works: sources, the three indexes,
+  per-turn retrieval, in plain terms.
 - `docs/operations.md` — runbook (compaction tuning, matrix bot setup,
   troubleshooting).
 - `docs/decisions.md` — the optional System One client and the decision

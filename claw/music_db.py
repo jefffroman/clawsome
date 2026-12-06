@@ -521,6 +521,28 @@ def _log_event(con: sqlite3.Connection, path: str, event: str, lost: dict[str, A
 SYSTEM_EVENTS: tuple[str, ...] = ("repopulated", "forgotten")
 
 
+def log_added(con: sqlite3.Connection, path: str, provenance: dict[str, Any], by: str) -> None:
+    """A file entering the library through ``music_add``, and where it came from.
+
+    Not a SYSTEM_EVENT: nothing was lost. ``new`` carries the provenance (the
+    source and, for a network download, the peer and the path it offered),
+    so the log answers "where did this come from" as well as "when".
+    """
+    with con:
+        con.execute(
+            "INSERT INTO edits(at, scope, subject, field, old, new, by) VALUES (?,?,?,?,?,?,?)",
+            (_now(), "track", path, "added", None,
+             json.dumps(provenance, sort_keys=True) if provenance else None, by),
+        )
+
+
+def added_since(con: sqlite3.Connection, since_iso: str) -> list[sqlite3.Row]:
+    """``added`` entries at or after ``since_iso`` (UTC ISO-8601), oldest first."""
+    return con.execute(
+        "SELECT * FROM edits WHERE field = 'added' AND at >= ? ORDER BY at, id",
+        (since_iso,)).fetchall()
+
+
 def repopulate(con: sqlite3.Connection, row: dict[str, Any], by: str = "ingest") -> None:
     """Restore a track to exactly what its file says. **Discards curation.**
 

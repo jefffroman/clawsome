@@ -1,54 +1,93 @@
 """claw.dj — rendering the links a DJ speaks between songs.
 
-The subprocesses are faked. What is worth testing here is not that Piper works
-but that this module never mis-pairs words with seams, never leaves a half
-rendered set behind, and never deletes clips a live playlist is still holding.
+The TTS server is a real Wyoming server on loopback with a fake voice behind
+it; ffmpeg is faked where a test is not about the audio chain. What is worth
+testing here is that each link is rendered with its own words and voice, that
+a refusal says why and leaves nothing behind, and that clips a live playlist
+is still holding are never deleted.
 
 PUBLIC MIRROR: neutral placeholders only.
 """
 from __future__ import annotations
 
 import asyncio
+import socket
 import time
 
 import pytest
+from wyoming.audio import AudioChunk, AudioStart, AudioStop
+from wyoming.error import Error
+from wyoming.server import AsyncEventHandler, AsyncTcpServer
+from wyoming.tts import Synthesize
 
 from claw import dj
 from claw.config import DjConfig
 
 
-def _cfg(tmp_path, **over) -> DjConfig:
-    """A config whose binaries exist, so the missing-binary guard is not what
-    every other test ends up exercising."""
-    piper = tmp_path / "piper"
-    piper.write_text("#!/bin/sh\n")
-    model = tmp_path / "voice.onnx"
-    model.write_text("not really a model")
-    return DjConfig(
-        enabled=True,
-        piper_binary=piper,
-        voice_model=model,
-        render_dir=tmp_path / "dj",
-        **over,
-    )
+class _Voice(AsyncEventHandler):
+    """Speaks any text in voice 'house' or 'guest': 0.1 s of PCM per word."""
+    heard: list[tuple[str, str | None]] = []
 
-
-def _fake_synth(counter_start: int = 100, count: int | None = None):
-    """Stand in for Piper: writes one file per line, named with an ascending
-    counter exactly as ``-d --output-dir-naming timestamp`` does."""
-    async def synth(self, texts, session, raw):
-        raw.mkdir(parents=True, exist_ok=True)
-        n = len(texts) if count is None else count
-        for i in range(n):
-            (raw / f"{counter_start + i}.wav").write_bytes(b"RIFF")
-    return synth
+    async def handle_event(self, event):
+        if not Synthesize.is_type(event.type):
+            return True
+        req = Synthesize.from_event(event)
+        name = req.voice.name if req.voice else None
+        _Voice.heard.append((req.text, name))
+        if name not in ("house", "guest"):
+            await self.write_event(Error(text=f"unknown voice {name!r}").event())
+            return False
+        fmt = dict(rate=24000, width=2, channels=1)
+        await self.write_event(AudioStart(**fmt).event())
+        for _ in req.text.split():
+            await self.write_event(AudioChunk(audio=b"\x00\x10" * 2400, **fmt).event())
+        await self.write_event(AudioStop().event())
+        return True
 
 
 @pytest.fixture
-def rendered(monkeypatch):
-    """Fake both subprocess stages; ``_finish`` just copies the source path."""
-    monkeypatch.setattr(dj.Announcer, "_synthesize", _fake_synth())
+def tts_uri():
+    """A Wyoming TTS server on a free loopback port, in its own thread's loop
+    so the synchronous tests below can asyncio.run() against it."""
+    import threading
 
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    loop = asyncio.new_event_loop()
+    server = AsyncTcpServer("127.0.0.1", port)
+    ready = threading.Event()
+
+    def run():
+        asyncio.set_event_loop(loop)
+        loop.run_until_complete(server.start(_Voice))
+        ready.set()
+        loop.run_forever()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    ready.wait(5)
+    _Voice.heard = []
+    yield f"tcp://127.0.0.1:{port}"
+    asyncio.run_coroutine_threadsafe(server.stop(), loop).result(5)
+    loop.call_soon_threadsafe(loop.stop)
+    t.join(5)
+
+
+def _cfg(tmp_path, uri="tcp://127.0.0.1:9", **over) -> DjConfig:
+    return DjConfig(
+        enabled=True,
+        tts_uri=uri,
+        voice="house",
+        voices={"house": "the house voice", "guest": "a guest"},
+        render_dir=tmp_path / "dj",
+        **{"render_timeout_s": 5.0, **over},
+    )
+
+
+@pytest.fixture
+def no_ffmpeg(monkeypatch):
+    """``_finish`` just copies the render, so the TTS half is what is tested."""
     async def finish(self, src, dst, text):
         dst.write_bytes(src.read_bytes())
         return dj.Clip(path=dst, text=text, duration_s=1.0, lufs=-14.0)
@@ -56,7 +95,7 @@ def rendered(monkeypatch):
     monkeypatch.setattr(dj.Announcer, "_finish", finish)
 
 
-# --- the newline hazard ------------------------------------------------
+# --- one line per link ------------------------------------------------
 
 @pytest.mark.parametrize("raw,flat", [
     ("that was one.\nhere is the next", "that was one. here is the next"),
@@ -65,158 +104,80 @@ def rendered(monkeypatch):
     ("already one line", "already one line"),
 ])
 def test_links_are_flattened_to_one_line(raw, flat):
-    # Piper renders one clip per input LINE, so an embedded newline would split
-    # a link in two and shift every later link onto the wrong seam.
+    # A TTS model may render text on either side of a newline as separate
+    # segments, each at its own pace.
     assert dj._one_line(raw) == flat
 
 
-def test_flattening_survives_the_render(tmp_path, rendered):
-    a = dj.Announcer(_cfg(tmp_path))
-    clips = asyncio.run(a.render(["first\nlink", "second"]))
-    assert [c.text for c in clips] == ["first link", "second"]
+# --- rendering through the TTS server ---------------------------------
+
+def test_a_link_renders_in_the_voice_asked_for(tmp_path, tts_uri, no_ffmpeg):
+    a = dj.Announcer(_cfg(tmp_path, tts_uri))
+    session = a.new_session()
+    clip = asyncio.run(a.render_one("that was\none. here is two", "guest", session, 3))
+    assert _Voice.heard == [("that was one. here is two", "guest")]
+    assert clip.text == "that was one. here is two"
+    assert clip.path == session / "03.wav"
+    assert clip.path.read_bytes()[:4] == b"RIFF"
+    # The raw render is scratch; only the finished clip stays.
+    assert sorted(p.name for p in session.iterdir()) == ["03.wav"]
 
 
-def test_synthesize_writes_one_sheet_line_per_link(tmp_path, monkeypatch):
-    """The real ``_synthesize``, against a faked subprocess.
+def test_the_raw_render_is_a_wav_of_what_the_server_sent(tmp_path, tts_uri):
+    import wave
+    from claw.tts import synthesize_to_wav
 
-    Worth testing directly rather than through a fake: the sheet is what Piper
-    splits on, so "one line per link" is the invariant the whole ordering
-    contract rests on — and the sheet staying on disk beside the clips is how
-    anyone answers "what was it actually asked to say".
-    """
-    seen = {}
-
-    async def fake_exec(program, args, timeout):
-        seen["program"], seen["args"] = program, [str(a) for a in args]
-        return 0, "", ""
-
-    monkeypatch.setattr(dj, "_exec", fake_exec)
-    cfg = _cfg(tmp_path, length_scale=0.9, sentence_silence=0.25)
-    session = cfg.render_dir / "session"
-    session.mkdir(parents=True)
-
-    asyncio.run(dj.Announcer(cfg)._synthesize(
-        ["that was one. here is two", "and three"], session, session / "raw"
-    ))
-
-    sheet = session / "lines.txt"
-    assert sheet.read_text().splitlines() == [
-        "that was one. here is two", "and three",
-    ]
-    assert seen["program"] == cfg.piper_binary
-    args = seen["args"]
-    assert args[args.index("-i") + 1] == str(sheet)
-    assert args[args.index("-m") + 1] == str(cfg.voice_model)
-    assert args[args.index("-d") + 1] == str(session / "raw")
-    # Per-render, and not what the streaming daemon was started with.
-    assert args[args.index("--length-scale") + 1] == "0.9"
-    assert args[args.index("--sentence-silence") + 1] == "0.25"
+    out = tmp_path / "x.wav"
+    seconds = asyncio.run(synthesize_to_wav(tts_uri, "one two three", "house", out, 5.0))
+    assert seconds == pytest.approx(0.3)
+    with wave.open(str(out)) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getsampwidth()) == (24000, 1, 2)
 
 
-def test_synthesize_surfaces_piper_stderr(tmp_path, monkeypatch):
-    async def fake_exec(program, args, timeout):
-        return 1, "", "no such voice"
-
-    monkeypatch.setattr(dj, "_exec", fake_exec)
-    cfg = _cfg(tmp_path)
-    session = cfg.render_dir / "session"
-    session.mkdir(parents=True)
-    with pytest.raises(dj.RenderFailed, match="no such voice"):
-        asyncio.run(dj.Announcer(cfg)._synthesize(["hello"], session, session / "raw"))
+def test_a_refused_voice_fails_with_the_servers_reason(tmp_path, tts_uri, no_ffmpeg):
+    a = dj.Announcer(_cfg(tmp_path, tts_uri))
+    session = a.new_session()
+    with pytest.raises(dj.RenderFailed, match="unknown voice 'nobody'"):
+        asyncio.run(a.render_one("hello", "nobody", session, 1))
+    assert list(session.iterdir()) == []
 
 
-# --- ordering ----------------------------------------------------------
-
-def test_clips_sort_numerically_not_lexicographically(tmp_path):
-    # The counter gains a digit eventually; a lexicographic sort would put
-    # 1000 before 999 and silently reorder the whole set on that day.
-    paths = [tmp_path / f"{n}.wav" for n in (999, 1000, 1001, 99)]
-    assert [p.stem for p in sorted(paths, key=dj._stamp_key)] == \
-        ["99", "999", "1000", "1001"]
-
-
-def test_unexpected_names_sort_last_without_raising(tmp_path):
-    paths = [tmp_path / "zz.wav", tmp_path / "7.wav"]
-    assert [p.stem for p in sorted(paths, key=dj._stamp_key)] == ["7", "zz"]
+def test_an_unreachable_server_fails_cleanly(tmp_path, no_ffmpeg):
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]  # nothing listens here once closed
+    a = dj.Announcer(_cfg(tmp_path, f"tcp://127.0.0.1:{port}"))
+    session = a.new_session()
+    with pytest.raises(dj.RenderFailed, match="cannot reach the TTS server"):
+        asyncio.run(a.render_one("hello", "house", session, 1))
+    assert list(session.iterdir()) == []
 
 
-def test_render_preserves_run_sheet_order(tmp_path, rendered):
-    a = dj.Announcer(_cfg(tmp_path))
-    lines = [f"link {i}" for i in range(1, 6)]
-    clips = asyncio.run(a.render(lines))
-    assert [c.text for c in clips] == lines
-    assert [c.path.name for c in clips] == \
-        ["01.wav", "02.wav", "03.wav", "04.wav", "05.wav"]
-
-
-# --- all of them, or none ---------------------------------------------
-
-def test_short_render_is_refused_rather_than_paired_up(tmp_path, monkeypatch):
-    # Pairing three clips onto four links would put the right words in the
-    # wrong seams, which sounds deliberate and is the worst outcome available.
-    monkeypatch.setattr(dj.Announcer, "_synthesize", _fake_synth(count=3))
-    a = dj.Announcer(_cfg(tmp_path))
-    with pytest.raises(dj.RenderFailed, match="3 clip"):
-        asyncio.run(a.render([f"link {i}" for i in range(4)]))
-
-
-def test_a_failed_render_leaves_nothing_behind(tmp_path, monkeypatch):
-    monkeypatch.setattr(dj.Announcer, "_synthesize", _fake_synth(count=1))
-    cfg = _cfg(tmp_path)
-    a = dj.Announcer(cfg)
-    with pytest.raises(dj.RenderFailed):
-        asyncio.run(a.render(["one", "two"]))
-    assert list(cfg.render_dir.iterdir()) == []
-
-
-def test_an_unexpected_error_is_wrapped_and_cleaned_up(tmp_path, monkeypatch):
-    async def boom(self, texts, session, raw):
+def test_a_failed_finish_leaves_nothing_behind(tmp_path, tts_uri, monkeypatch):
+    async def finish(self, src, dst, text):
+        dst.write_bytes(b"half")
         raise OSError("disk went away")
-    monkeypatch.setattr(dj.Announcer, "_synthesize", boom)
-    cfg = _cfg(tmp_path)
+
+    monkeypatch.setattr(dj.Announcer, "_finish", finish)
+    a = dj.Announcer(_cfg(tmp_path, tts_uri))
+    session = a.new_session()
     with pytest.raises(dj.RenderFailed, match="disk went away"):
-        asyncio.run(dj.Announcer(cfg).render(["one"]))
-    assert list(cfg.render_dir.iterdir()) == []
+        asyncio.run(a.render_one("hello", "house", session, 1))
+    assert list(session.iterdir()) == []
 
 
-# --- refusals ----------------------------------------------------------
-
-def test_empty_run_sheet_renders_nothing(tmp_path, rendered):
-    assert asyncio.run(dj.Announcer(_cfg(tmp_path)).render([])) == []
-
-
-def test_a_blank_link_is_refused(tmp_path, rendered):
-    a = dj.Announcer(_cfg(tmp_path))
-    with pytest.raises(dj.RenderFailed, match="link 2 is empty"):
-        asyncio.run(a.render(["something", "   "]))
-
-
-def test_too_many_links_is_refused(tmp_path, rendered):
-    a = dj.Announcer(_cfg(tmp_path, max_links=3))
-    with pytest.raises(dj.RenderFailed, match="more than the 3"):
-        asyncio.run(a.render([f"link {i}" for i in range(4)]))
-
-
-def test_missing_binary_names_the_path(tmp_path, rendered):
-    cfg = _cfg(tmp_path)
-    cfg.piper_binary.unlink()
-    with pytest.raises(dj.RenderFailed, match=str(cfg.piper_binary)):
-        asyncio.run(dj.Announcer(cfg).render(["hello"]))
-
-
-def test_missing_voice_model_names_the_path(tmp_path, rendered):
-    cfg = _cfg(tmp_path)
-    cfg.voice_model.unlink()
-    with pytest.raises(dj.RenderFailed, match="voice model"):
-        asyncio.run(dj.Announcer(cfg).render(["hello"]))
+def test_a_blank_link_is_refused(tmp_path, tts_uri, no_ffmpeg):
+    a = dj.Announcer(_cfg(tmp_path, tts_uri))
+    with pytest.raises(dj.RenderFailed, match="says nothing"):
+        asyncio.run(a.render_one("   ", "house", a.new_session(), 1))
+    assert _Voice.heard == []
 
 
 # --- telling a clip from a track --------------------------------------
 
-def test_is_clip_recognises_our_own_renders(tmp_path, rendered):
-    cfg = _cfg(tmp_path)
-    a = dj.Announcer(cfg)
-    (clip,) = asyncio.run(a.render(["hello"]))
+def test_is_clip_recognises_our_own_renders(tmp_path, tts_uri, no_ffmpeg):
+    a = dj.Announcer(_cfg(tmp_path, tts_uri))
+    clip = asyncio.run(a.render_one("hello", "house", a.new_session(), 1))
     assert a.is_clip(clip.path)
     assert a.is_clip(str(clip.path))
 
@@ -270,7 +231,7 @@ def test_reap_on_a_missing_render_dir_is_quiet(tmp_path):
 
 def test_sessions_do_not_collide_within_one_second(tmp_path):
     a = dj.Announcer(_cfg(tmp_path))
-    assert len({a._session_dir() for _ in range(5)}) == 5
+    assert len({a.new_session() for _ in range(5)}) == 5
 
 
 # --- the loudness assertion, and the one it deliberately is not ---------
@@ -437,7 +398,7 @@ def test_a_loud_link_is_cut_to_the_target_whatever_its_peak(tmp_path, monkeypatc
 
 
 def test_the_target_is_measured_in_the_final_format(tmp_path, monkeypatch):
-    # An absolute reading: Piper's mono upmixed to stereo can move it, so the
+    # An absolute reading: a mono render upmixed to stereo can move it, so the
     # probe carries the library's rate and channels, not the source's.
     calls, src = _level_rig(tmp_path, monkeypatch, flat=None, saturated=-20.0)
     a = dj.Announcer(_cfg(tmp_path, target_lufs=-17.0, pad_ms=0))
@@ -460,3 +421,25 @@ def test_target_lufs_parses_from_config():
     from claw.config import _parse_dj
     assert _parse_dj({"target_lufs": "-17"}).target_lufs == -17.0
     assert _parse_dj({"target_lufs": None}).target_lufs is None
+
+
+
+# --- the caller sets a link's timeout ------------------------------------
+
+def _record_timeout(monkeypatch) -> list:
+    seen: list = []
+
+    async def fake(uri, text, voice, path, timeout):
+        seen.append(timeout)
+        path.write_bytes(b"raw")
+        return 1.0
+    monkeypatch.setattr(dj, "synthesize_to_wav", fake)
+    return seen
+
+
+def test_a_link_takes_the_timeout_it_is_given(tmp_path, monkeypatch, no_ffmpeg):
+    seen = _record_timeout(monkeypatch)
+    a = dj.Announcer(_cfg(tmp_path, render_timeout_s=7.0))
+    asyncio.run(a.render_one("hello", "house", a.new_session(), 2, timeout=235.0))
+    asyncio.run(a.render_one("hello", "house", a.new_session(), 1))
+    assert seen == [235.0, 7.0]                   # given; else render_timeout_s

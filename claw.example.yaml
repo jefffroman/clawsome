@@ -104,6 +104,22 @@ cron:
                                         # agent as a deliver-or-discard review.
                                         # `at` jobs only; cron keeps the default.
 
+# Calendar (calendar_add / _edit / _remove / _list / _remind). Omit the block for
+# no calendar tools. Events live in a JSON file in each agent's workspace;
+# reminders are one-shot cron jobs the calendar owns (so cron must be enabled):
+# stored as offsets from their event, they move when it moves, their text is
+# rendered from the event when they fire, and they are reconciled against the
+# file at every start. cron_remove refuses them and names the calendar call.
+calendar:
+  exposed_to: []                        # e.g. [agent-1]
+  # file: calendar/events.json          # relative to the workspace
+  # tz: America/New_York                # default: the gateway tz
+  # deliver_to: "@user-1:example.com"   # default: cron.default_deliver_to
+  default_reminders: [1d, 1h]           # timed events
+  default_reminders_all_day: [1d]       # counted back from all_day_at
+  all_day_at: "09:00"
+  default_duration_min: 60
+
 # Bluetooth radio control (macOS only, via blueutil). Omit the whole block to
 # disable. Two gates answering different questions: `exposed_to` says who may
 # drive the radio, `verbs` says what may be done to it — an unlisted verb is
@@ -144,9 +160,11 @@ systemone:
 # Decision gate: the outer loop in front of the LLM. Each human turn (matrix or
 # voice, one message at a time) is first offered to the direct handlers: the
 # scorer picks one handler's description or "none", and a handler answers only
-# when picked with at least `min_confidence` (its own, if it sets one).
-# Everything else — "none", an unsure pick, a scorer that is down or slow, a
-# tool that fails — goes to the LLM exactly as without a gate (fail open). A
+# when picked with probability at least `min_probability` in context AND the
+# message read alone does not rule it out (gives it under `veto_probability`).
+# Everything else — "none", an unsure or vetoed pick, a scorer that is down or
+# slow, a tool that fails — goes to the LLM exactly as without a gate (fail
+# open). Speaker names are left out of what the scorer reads. A
 # direct answer is written to the transcript like any other turn.
 #
 # A handler is declarative: one tool from the agent's own registry and FIXED
@@ -171,7 +189,12 @@ gate:
                                         # so it is a latency guarantee, not a
                                         # transport setting. Retrieval waits
                                         # longer, deliberately.
-  min_confidence: 0.8                   # 1 - normalised entropy of the pick
+  min_probability: 0.85                 # the pick's probability, read with
+                                        # the conversation
+  veto_probability: 0.05                # the message read ALONE gives the
+                                        # pick less than this: vetoed. A veto,
+                                        # not a second vote — a terse "next"
+                                        # is weak alone, not contrary. 0 = off
   context_turns: 6                      # prior user/assistant messages the
                                         # scorer sees with the new one
   handlers: []
@@ -188,7 +211,6 @@ gate:
   #   outcomes:
   #     skipped: {reply_fn: skipping_to, fallback: ["Skipping."]}   # "Skipping to <title> by <artist>."
   #     end_of_queue: {reply: "That was the last one."}
-  #   min_confidence: 0.85               # optional per-handler bar
 
 # Local music playback through a long-lived mpv held open on an IPC socket.
 # Absent block = disabled. Outputs are a NAMED list: the agent asks for an id,
@@ -207,6 +229,12 @@ music:
   # connect steals it (macOS promotes a BT audio device to default on connect).
   switchaudio_binary: /opt/homebrew/bin/SwitchAudioSource
   connect_timeout_s: 15                 # wake a BT speaker, then refuse
+  # music_add: where finished downloads wait (st: handles), and how files are
+  # copied in. Leave add_command unset to copy directly (the gateway's user owns
+  # the library); set it to a privileged helper otherwise — see
+  # contrib/music-add-helper.sh and docs/configuration.md.
+  # staging_dir: /path/to/staging
+  # add_command: [/usr/bin/sudo, -n, /path/to/music-add-helper.sh]
   # How playback level is set. Every value here is a property of YOUR
   # collection — measure it (the music CLI's `ingest`, then `stats`).
   # LUFS is how loud a track sounds; true peak is how much gain it can take.
@@ -225,22 +253,42 @@ music:
     pool_factor: 2                      # minutes offered per minute asked for
     default_minutes: 60
     max_tracks: 60
-  # music_dj: the agent speaks between the songs. Links are rendered by the
-  # Piper CLI (not a streaming TTS daemon) to WAVs queued as playlist entries
-  # of their own, so speech never plays over music. Absent/disabled = no tool.
+  # music_dj: the agent speaks between the songs. Each link is rendered by a
+  # Wyoming TTS server to a WAV queued as a playlist entry of its own, so
+  # speech never plays over music. Absent/disabled = no tool.
   dj:
     enabled: false
-    piper_binary: /path/to/venv/bin/piper
-    voice_model: /path/to/piper/en_US-joe-medium.onnx
+    tts_uri: tcp://127.0.0.1:10201        # any Wyoming TTS server
+    voice: house                          # the default; must be in `voices`
+    voices:                               # offered to the agent: name -> description
+      house: "The house DJ"
     render_dir: /path/to/run/dj           # regenerable cache; reaped by age
     drive: 1.0                            # soft-clip timbre, level held; 1.0 = off
     target_lufs: null                     # link level on the finished clip; null = render's own
     max_true_peak_dbfs: -1.0              # the one loudness check made on a clip
     max_links: 12
+  # Sets rendered to HLS for a player on another device (a phone): one
+  # encoder per set, a growing EVENT playlist served by the ingress under
+  # /hls/ (so http_api must be enabled). The phone's own controls run it;
+  # the gateway only listens to its position beacon. Needs an output with
+  # `kind: hls` below.
+  hls:
+    enabled: false
+    dir: /path/to/run/hls                 # sets, reaped after keep_days
+    base_url: http://host.example:11501   # how the PLAYER reaches the ingress
+    title: Radio                          # the player page's title
+    bitrate: 256k
+    segment_s: 6
+    keep_days: 7
+    close_margin_s: 90                    # end a set this near its end...
+    idle_close_s: 900                     # ...or after this long unheard from
+    beacon_stale_s: 20                    # older = not known to be playing
   # `bluetooth_address` ABSENT means a wired/built-in output with no connect
   # step — it is never null. At most one output may set `default: true`.
-  # There is deliberately no per-output volume: every digital stage stays at
-  # unity and loudness is set downstream, on the amplifier.
+  # `device_volume` (0-100) is a setpoint re-applied on every new queue play,
+  # not a standing attenuation: keep it at 100 and set loudness downstream.
+  # `kind: hls` (at most one) is not a speaker: no device, volume or address,
+  # and never the default.
   outputs:
     - id: room-a
       name: Room A
@@ -252,6 +300,9 @@ music:
       name: Room B
       mpv_device: coreaudio/BuiltInSpeakerDevice
       coreaudio_name: Built-in Speakers
+    # - id: phone
+    #   name: Phone
+    #   kind: hls
 
 subagents:
   max_concurrent: 8
@@ -376,47 +427,76 @@ commands:
   allow:
     - "@user-1:matrix.example.com"
 
-# Voice pipeline — global service config. One WebSocket server fronts every
-# device on the gateway. Session-level tunings live here (they're global, not
-# per-device); the only per-agent voice setting is `piper_voice` (below).
-# Physical devices and their agent binding live in the `devices:` block.
-# Omit this whole block to disable voice gateway-wide.
+# Voice — claw-side only. claw never touches audio: a voice client POSTs
+# transcripts to the ingress below (POST /voice/turn) and speaks the reply
+# through a text-to-speech server (see docs/voice.md). Spoken turns get a note
+# asking for short, speakable replies — on by default; this block only changes
+# its wording, or turns it off with "". It has no other keys.
 # voice:
-#   # WebSocket server bind address. 0.0.0.0 = listen on all interfaces.
-#   # Restrict to a Tailscale interface IP for tighter scoping.
-#   bind_host: 0.0.0.0
-#   bind_port: 11500
-#   # Shared token the firmware presents on connect. One line, mode 0600.
-#   # Omit to disable auth — only safe on a fully closed network.
-#   auth_token_file: /path/to/credentials/voice.token
-#   # Wyoming endpoints for STT / TTS / wake. Defaults assume local services
-#   # on the conventional Wyoming ports. The wake server loads its own *.onnx
-#   # models (its model dir IS the wake-word set); the gateway evaluates all
-#   # of them and any detection wakes the device's bound agent.
-#   piper_uri: tcp://127.0.0.1:10200
-#   whisper_uri: tcp://127.0.0.1:10300
-#   openwakeword_uri: tcp://127.0.0.1:10400
-#   # Session-level pipeline tunings (global):
-#   multi_turn_window_s: 7.0      # keep mic hot N s after a reply (0 = re-wake)
-#   preroll_seconds: 15.0         # prepend N s of pre-wake ambient to STT
-#   endpoint_silence_ms: 1000     # end-of-speech threshold pushed in HelloAck
-#   # Resample TTS to this rate before sending (Hz). Set it for devices whose
-#   # playback clock is fixed — e.g. the ESP32-S3-BOX-3, whose shared-clock I2S
-#   # locks the speaker to the 16 kHz the mic runs at. Default 16000. Use `null`
-#   # to send Piper's native rate untouched (hardware with an independent,
-#   # higher-rate playback clock).
-#   tts_sample_rate: 16000
+#   modality_hint: "Speak briefly and plainly."
 
-# Physical devices. Each device's Hello.device_id resolves here → the bound
-# `agent` answers, and the matching endpoint supplies identity (sender_id =
-# device_id/endpoint_id, sender_name = endpoint name). A device has one voice
-# endpoint plus, later, sensor endpoints (event/state). Omit if no devices.
+# Devices calling POST /voice/turn. Each resolves to the agent that answers and
+# the session its turns fold into (default "home": a household shares one).
 # devices:
-#   - device_id: box3            # what the firmware sends in Hello
-#     name: Box3                 # device-level label (logs/fallback)
-#     agent: example             # which agent this device talks to
+#   - device_id: kitchen-box     # what the caller sends as device_id
+#     name: Kitchen
+#     agent: example
+#     session: home              # optional
 #     endpoints:
-#       - { id: voice, type: voice, name: "Box3" }
+#       - { id: voice, type: voice, name: "Kitchen" }
+
+# Local services reporting events through POST /event (e.g. a Soulseek daemon).
+# `session` is where an event goes when it is not addressed back to the
+# conversation that asked; `instructions` are prepended per event kind.
+# sources:
+#   - id: soulseek
+#     agent: example
+#     session: music-fetch
+#     instructions:
+#       staged: "Add it with music_add, then tell them in a line what arrived."
+#       partial: "Add what came in if it stands on its own; say what is missing."
+#       failed: "Read the reasons; retry from another peer if it is worth it."
+#       wishlist-match: "Download the best result; remove the wish once satisfied."
+
+# claw's HTTP ingress: mounts /voice/turn when devices are configured and /event
+# when sources are. No authentication — bind to localhost unless a caller lives
+# on another machine.
+# http_api:
+#   enabled: true
+#   bind_host: 127.0.0.1
+#   bind_port: 11501
+
+# Soulseek tools (soulseek_search/download/status/wishlist) — a client of a
+# separate daemon that owns the network session. Absent = no tools.
+# soulseek:
+#   base_url: http://127.0.0.1:11503
+#   exposed_to: [example]
+
+# Local screening of external text for instructions aimed at an AI
+# (claw/screening.py, docs/email.md): advisory and fail-open. One classifier;
+# a threshold per fenced source, measured for that classifier on that kind of
+# text. A source not listed is not screened. systemone needs `systemone:`.
+# screening:
+#   classifier: systemone
+#   sources: { email: 0.3, web_search: 0.2, soulseek: 0.1 }   # measure your own
+
+# Mailboxes for the email_* tools (claw/mail, docs/email.md). Absent = no
+# tools. Each mailbox names a backend plugin and grants agents some of
+# list / read / send; an agent's default mailbox is the first it holds any
+# permission on. `inbound` turns each arrival into a stateless system turn
+# (sender + subject, never the body) whose reply goes to deliver_to, like a
+# cron job's. A mailbox whose credentials file is missing stays listed,
+# marked unusable, rather than disappearing.
+# email:
+#   state_file: ~/.claw/mail/state.db       # handles, announced arrivals, threads
+#   attachments_dir: downloads/email          # workspace-relative
+#   mailboxes:
+#     - name: main
+#       backend: agentmail                    # pip install 'clawsome[email]'
+#       address: inbox@example.org
+#       credentials_file: ~/.claw/credentials/agentmail.key   # the API key, alone
+#       agents: { example: [list, read, send] }
+#       inbound: { agent: example, deliver_to: "@user-1:example.org" }
 
 agents:
   - id: example
@@ -460,13 +540,6 @@ agents:
       allow_bots: mentions
       allow_from:
         - "@user-1:matrix.example.com"
-    # Optional voice block: enables this agent for spoken replies. Requires
-    # the top-level `voice:` service block, and a device in `devices:` that
-    # binds to this agent. Omit to leave this agent matrix-only. The only
-    # per-agent voice setting is the TTS voice — wake words belong to the wake
-    # server, and session tunings are global (top-level `voice:`).
-    # voice:
-    #   # Piper voice for this agent's spoken replies. See
-    #   # https://github.com/rhasspy/piper/blob/master/VOICES.md for the
-    #   # current voice catalog. Each agent may use a distinct voice.
-    #   piper_voice: en_US-libritts-high
+    # An agent answers voice when a device in `devices:` binds to it; there is
+    # no per-agent voice setting. Which voice speaks a reply is the voice
+    # stack's choice (see docs/voice.md).

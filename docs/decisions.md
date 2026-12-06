@@ -79,6 +79,8 @@ search. Any service that implements the endpoint above works. Two notes:
   — keep the gate's handler count under that cap (the gate adds one option,
   `none`). Their probabilities are generally **uncalibrated**: set thresholds
   from measured routing, not from theory (see *Tuning* below).
+  [SemIf](https://github.com/TheoLeeCJ/SemIf) (MIT) is one such reproduction;
+  it has its own API, so it needs a thin HTTP wrapper speaking the format above.
 
 Quick check:
 
@@ -127,13 +129,31 @@ timestamp envelope is applied, **before** memory retrieval and the LLM:
 2. **No handlers → pass through**, without calling the service. The log says
    `-> llm (no-handlers)`.
 3. **One `choice` question.** State = the last `context_turns` user/assistant
-   messages (tool traffic, synthetic notes and envelopes removed) plus the new
-   message. Options = each handler's `description`, plus `none` ("needs a
-   conversational reply, more than one action, or anything not listed").
-4. **Route.** A handler runs only if it is the pick with `confidence` at or
-   above its bar (its own `min_confidence`, else the gate's). Everything else —
-   `none`, a low-confidence pick, any service failure — continues into the
-   ordinary LLM turn, unchanged.
+   messages (tool traffic, synthetic notes, envelopes and speaker names
+   removed) plus the new message. Options = each handler's `description`, plus
+   `none` ("needs a conversational reply, more than one action, or anything not
+   listed").
+4. **Route.** The pick needs probability at least `min_probability` — its own
+   probability, not the distribution's `confidence`. Then, if there was any
+   context, the same question is asked of the **new message alone**; if that
+   gives the pick less than `veto_probability`, the pick is vetoed. Everything
+   else — `none`, a pick under the bar, a veto, any service failure — continues
+   into the ordinary LLM turn, unchanged. Both reads share one `timeout_s`.
+
+   *Why the pick's probability.* `confidence` (1 − normalised entropy) also
+   charges a pick for how the *losing* mass is spread, so every handler added
+   gives that mass somewhere new to go: a 0.90 pick read as 0.71.
+
+   *Why two reads.* Context is what routes a terse follow-up ("next", "keep
+   going" mean nothing alone), but it also lets the conversation's topic answer
+   for the message: right after "stop the music" / "Done, music's off", a
+   "thank you, a little too early" scored *stop* at ~0.9 in context and ~0.001
+   alone. Alone the message misses the terse ones but is rarely fooled, so it
+   is a **veto, not a second vote**: "next" alone is weak (~0.1), not contrary,
+   and passes. The second read is made only for a pick that cleared the bar.
+
+   *Why no speaker names.* Who asked does not change what a request means; a
+   name, or a voice device's label, is only more words for the scorer.
 5. **Direct answer.** The handler performs its action and produces the reply.
    The user message and the reply are written to the transcript like any turn
    (so the next turn — direct or LLM — has the context), the reply goes out
@@ -171,7 +191,8 @@ gate:
   enabled: true
   exposed_to: [agent-1]
   timeout_s: 2.0
-  min_confidence: 0.8
+  min_probability: 0.85
+  veto_probability: 0.05
   context_turns: 6
   handlers:
     - id: audio-pause
@@ -190,7 +211,6 @@ gate:
           fallback: ["Skipping.", "Next one."]
         end_of_queue:
           reply: "That was the last one — the queue's finished."
-      min_confidence: 0.75
     - id: audio-status
       description: "Identify the song, artist or other audio that is playing right now"
       tool: music_status
@@ -220,7 +240,9 @@ per-request timeout overrides it for connect, read, write and pool alike.
 |---|---|---|---|
 | `enabled` | bool | `false` | Master switch. |
 | `exposed_to` | list[str] | `[]` | Agent ids that get a gate. Top-level agents only; subagents never do. |
-| `min_confidence` | float | `0.8` | Default bar, within [0, 1]. |
+| `timeout_s` | float | `2.0` | The gate's deadline, shared by both reads. |
+| `min_probability` | float | `0.85` | The pick's probability in context must reach this. Within [0, 1]. |
+| `veto_probability` | float | `0.05` | Read alone, the message must give the pick at least this. Within [0, 1]; `0` disables the second read. |
 | `context_turns` | int | `6` | Prior user/assistant messages included in the state. `0` = the new message alone. |
 | `handlers` | list | `[]` | See below. **Requires a `systemone:` block**; a gate with no handlers needs none. |
 
@@ -236,7 +258,6 @@ config-gated family such as `music_*`, or a skill `tool.py`) and calls it with
 | `description` | yes | **What the service reads to decide.** Write it as the request it handles, not as the implementation. This is the main tuning surface. |
 | `tool` | yes | Tool name. A handler naming a tool the agent does not have is dropped at startup with an `ERROR` log (the gateway still starts). |
 | `args` | no | Fixed arguments for the tool. |
-| `min_confidence` | no | This handler's own bar — e.g. higher for a destructive action. |
 
 Then **one** of two shapes:
 
@@ -268,12 +289,13 @@ Exactly one per handler (text shape) or per outcome:
 | Name | Use with | Says |
 |---|---|---|
 | `skipping_to` | `music_control` `next`, outcome `skipped` | "Skipping to \<title\> by \<artist\>." / "Skipping — the DJ's up next." |
-| `playing_brief` | `music_status` | "Now playing: \<title\> by \<artist\>." / "Paused: …" / "Nothing is playing." |
+| `playing_brief` | `music_status` | "Now playing: \<title\> by \<artist\>." / "Paused: …" / "Nothing is playing locally." |
 
 ### Validation
 
-At load: unknown keys anywhere in the two blocks raise; `min_confidence`
-outside [0, 1], negative `context_turns`, duplicate or reserved (`none`)
+At load: unknown keys anywhere in the two blocks raise (the retired
+`min_confidence`, gate-level or per handler, with a message naming its
+replacement); `min_probability` or `veto_probability` outside [0, 1], negative `context_turns`, duplicate or reserved (`none`)
 handler ids, an unknown `reply_fn`, zero or several reply forms, `fallback`
 without `reply_fn`, `relay` in an outcome, and handlers without a `systemone`
 block all fail the load. Binding a handler to a tool happens at agent
@@ -293,9 +315,10 @@ than failing the boot.
 | `[<agent>] gate handlers: a, b, c` | At boot: the handlers bound for this agent. |
 | `-> llm (no-handlers)` | Eligible turn, no handlers; the service was not called. |
 | `-> llm (none, none @ 0.86)` | The service picked `none`. |
-| `-> llm (low-confidence, <id> @ 0.79)` | Picked a handler, under its bar. The number is what to tune against. |
+| `-> llm (below-bar, <id> @ 0.79)` | Picked a handler, in context, under `min_probability`. The number is what to tune against. |
+| `-> llm (vetoed, <id> @ 0.91, alone 0.002)` | Picked in context, but the message alone ruled it out. |
 | `-> llm (scorer-error)` | Service unreachable, slow or erroring (a WARNING line has the detail). |
-| `-> <id> (chosen, <id> @ 0.92)` | Direct answer follows. |
+| `-> <id> (chosen, <id> @ 0.92, alone 0.874)` | Direct answer follows. (`alone` is absent when there was no context to read without.) |
 | `turn complete (direct: <id>, …)` | The direct turn finished. |
 | `handler <id> declined: <tool> returned …` | The tool did not report success; the LLM takes the turn. |
 
@@ -304,7 +327,7 @@ No gate line at all on a turn means it was not eligible (cron, merged batch,
 
 ## Tuning
 
-Descriptions and bars are tuned against **measured routing**, not intuition:
+Descriptions and the two thresholds are tuned against **measured routing**, not intuition:
 
 1. Write a set of utterances: several phrasings per handler (short and long,
    typed and spoken style, with and without a preceding exchange), and — more
@@ -313,11 +336,13 @@ Descriptions and bars are tuned against **measured routing**, not intuition:
    album by them", "remind me to stop the music at 10pm", "pause the music and
    tell me the time").
 2. Run them through `DecisionGate.decide` against the real service, with
-   realistic conversation state. Count correct routes and, separately,
+   realistic conversation state — real transcripts at the positions the
+   requests were made, in the shape the gate reads (no speaker names). Count correct routes and, separately,
    **wrong handlers above their bar** — the only dangerous outcome. A miss
    costs an LLM turn; a wrong handler does the wrong thing.
-3. Adjust descriptions or per-handler bars until wrong-above-bar is zero, then
-   watch the `-> llm (low-confidence, …)` lines in real use.
+3. Adjust descriptions, then the two thresholds, until wrong-above-bar is
+   zero; prefer the middle of the range of values that achieve it over the
+   edge. Then watch the `below-bar` and `vetoed` lines in real use.
 
 Options compete: changing one description can move another handler's
 scores. Re-run the whole set after every change.
@@ -354,6 +379,6 @@ so code that needs fields reads them from `data`:
 An outcomes handler requires a `data` whose result carries a `result` field.
 
 **A handler that is not a tool call** can be written as a Python class with
-`id`, `description`, `min_confidence` and `async handle(ctx) -> str | None`
+`id`, `description` and `async handle(ctx) -> str | None`
 (the `DirectHandler` protocol) and passed to `DecisionGate` directly; the
 declarative form covers the common case.

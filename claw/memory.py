@@ -29,6 +29,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
+# Before chromadb (and the onnxruntime it loads for the embedder) is imported.
+# onnxruntime ships Microsoft's 1DS telemetry client and posts to an external
+# collector unless told not to; a local-first gateway must not phone home.
+# setdefault, so an operator who wants it on can still say so.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
 import chromadb
 import networkx as nx
 from chromadb.utils import embedding_functions
@@ -191,7 +198,10 @@ class MemoryIndex:
         self.embedder = embedding_functions.DefaultEmbeddingFunction()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         db_path = str(self.data_dir / "chroma_db")
-        self.chroma_client = chromadb.PersistentClient(path=db_path)
+        self.chroma_client = chromadb.PersistentClient(
+            path=db_path,
+            settings=chromadb.config.Settings(anonymized_telemetry=False),
+        )
         log.info("[%s] chromadb ready at %s", self.agent_id, db_path)
 
     async def warmup_async(self) -> None:

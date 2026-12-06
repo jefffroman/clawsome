@@ -74,6 +74,15 @@ def _parser() -> argparse.ArgumentParser:
     cand.add_argument("--minutes", type=float)
     cand.add_argument("--limit", type=int)
 
+    add = sub.add_parser("add", help="add a staged download (st: handle) to the library")
+    add.add_argument("handle")
+    add.add_argument("--artist", required=True)
+    add.add_argument("--album")
+    add.add_argument("--title")
+    add.add_argument("--merge", action="store_true", help="add into an existing album")
+    add.add_argument("--new-artist", action="store_true",
+                     help="it is a different artist from the near match")
+
     ing = sub.add_parser("ingest", help="scan files into the catalogue")
     ing.add_argument("paths", nargs="*", type=Path,
                      help="files to ingest; omit to sweep the whole library")
@@ -152,6 +161,13 @@ async def _run(args: argparse.Namespace) -> str:
         return await tools["music_curate"].run(
             {"query": " ".join(args.query), "scope": args.scope, **fields}
         )
+    if args.verb == "add":
+        if "music_add" not in tools:
+            return "error: music.staging_dir is not configured"
+        return await tools["music_add"].run({
+            "handle": args.handle, "artist": args.artist, "album": args.album,
+            "title": args.title, "merge": args.merge, "new_artist": args.new_artist,
+        })
     if args.verb == "ingest":
         return _ingest(cfg, args)
     if args.verb == "stats":

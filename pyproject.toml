@@ -62,6 +62,9 @@ dependencies = [
     # because the endpoint is general (any text-bringing client), not voice-
     # gateway-specific — enable it via the `http_api:` config block.
     "aiohttp>=3.9",
+    # The music DJ renders its links through a Wyoming TTS server (claw.tts).
+    # Pure Python, no dependencies of its own.
+    "wyoming>=1.5,<2",
 ]
 
 [project.optional-dependencies]
@@ -69,12 +72,18 @@ dev = [
     "pytest>=8",
     "pytest-asyncio>=0.23",
 ]
+# Mailbox backends (claw/mail). Each backend imports its service SDK lazily;
+# a mailbox whose package is missing reports that as its status.
+email = [
+    "agentmail>=2,<3",
+]
 # NOTE: there is no `voice` extra. The audio pipeline (box WebSocket, wake,
 # STT, TTS, resampling) is NOT part of clawsome — it lives in the separate
 # `voice-gateway` sibling, which is only usable by our custom edge firmware and
-# carries its own deps (wyoming, websockets, numpy, scipy, openwakeword,
-# onnxruntime). clawsome ships only the *claw-side* of voice: the HTTP turn
-# endpoint (aiohttp, core above) + the modality hint config. The in-house ONNX
+# carries its own deps (websockets, numpy, scipy, openwakeword, onnxruntime).
+# clawsome ships only the *claw-side* of voice: the HTTP turn endpoint
+# (aiohttp, core above), the modality hint config, and the DJ's Wyoming TTS
+# client (wyoming, core above). The in-house ONNX
 # wake *server* is likewise a standalone `wake-server` component with its own
 # deps; it imports nothing from clawsome.
 
@@ -103,6 +112,10 @@ filterwarnings = [
 
 [tool.setuptools.packages.find]
 include = ["claw*"]
+
+[tool.setuptools.package-data]
+# The HLS player page and its vendored hls.js (pinned: see hls_static/README).
+claw = ["hls_static/*"]
 
 [tool.setuptools.dynamic]
 version = {attr = "claw.__version__"}

@@ -175,6 +175,11 @@ class JobRunner:
         # `at` jobs found already-missed-beyond-grace at load: pruned from disk
         # and surfaced to their owning agent by review_missed_jobs() at boot.
         self._missed_at_load: list[dict[str, Any]] = []
+        # agent id -> that agent's calendar (claw.calendar.CalendarStore).
+        # Calendar reminders are ordinary `at` jobs carrying a `calendar` ref;
+        # the store renders their text at fire time, explains them to
+        # cron_remove, and reconciles them against its file once we start.
+        self.calendars: dict[str, Any] = {}
 
     def start(self) -> None:
         if not self.cfg.cron.enabled:
@@ -182,6 +187,11 @@ class JobRunner:
             return
         self._load_jobs_from_disk()
         self.scheduler.start()
+        for agent_id, cal in self.calendars.items():
+            try:
+                cal.reconcile()
+            except Exception:
+                log.exception("scheduler: calendar reconcile failed for %s", agent_id)
 
     def shutdown(self) -> None:
         try:
@@ -300,7 +310,7 @@ class JobRunner:
             func=self._dispatch,
             trigger=trigger,
             id=job_id,
-            args=[agent_id, message, job_id, deliver_to],
+            args=[agent_id, message, job_id, deliver_to, job.get("calendar")],
             replace_existing=False,
             max_instances=self.cfg.cron.max_instances_per_job,
         )
@@ -318,17 +328,40 @@ class JobRunner:
 
     # --- dispatch --------------------------------------------------------
 
-    async def _dispatch(self, agent_id: str, message: str, job_id: str, deliver_to: str) -> None:
+    def _calendar_text(self, agent_id: str, ref: dict[str, Any] | None) -> str | None | bool:
+        """A calendar reminder's text, rendered from its event as it is now.
+        ``False`` = not a calendar job (or no calendar to ask, or it raised):
+        use the stored message. ``None`` = the reminder no longer exists."""
+        cal = self.calendars.get(agent_id) if ref else None
+        if cal is None:
+            return False
+        try:
+            return cal.render_reminder(ref)
+        except Exception:
+            log.exception("scheduler: rendering calendar reminder %s failed; "
+                          "using the stored message", ref)
+            return False
+
+    async def _dispatch(self, agent_id: str, message: str, job_id: str, deliver_to: str,
+                        calendar: dict[str, Any] | None = None) -> None:
         agent = self.agents.get(agent_id)
         if agent is None:
             log.warning("scheduler: job %s fired but agent %s gone", job_id, agent_id)
             return
+        text = self._calendar_text(agent_id, calendar)
+        if text is None:
+            log.warning("scheduler: calendar job %s fired but its reminder %s is gone; "
+                        "not delivering", job_id, calendar)
+            return
+        if text is not False:
+            message = text
         log.info("scheduler: firing job %s -> agent %s deliver_to=%s", job_id, agent_id, deliver_to)
         msg = InboundMessage(
             peer_id=deliver_to,
             sender_name="cron",
             text=message,
             channel="cron",
+            stateless=True,
         )
         try:
             await agent.handle_inbound(msg)
@@ -381,6 +414,11 @@ class JobRunner:
                     "scheduler: missed job %s has no usable agent/deliver_to; "
                     "skipping review", job.get("id") or job.get("name"))
                 continue
+            text = self._calendar_text(agent_id, job.get("calendar"))
+            if text is None:
+                continue  # its event or reminder was removed since
+            if text is not False:
+                job = {**job, "message": text}
             groups.setdefault((agent_id, deliver_to), []).append(job)
         for (agent_id, deliver_to), group in groups.items():
             msg = InboundMessage(
@@ -434,16 +472,19 @@ class JobRunner:
                     == _normalize_run_date(b.get("run_date") or "")[:16])
         return (a.get("cron") or "") == (b.get("cron") or "")
 
-    def add_job(self, job: dict[str, Any]) -> dict[str, Any] | None:
+    def add_job(self, job: dict[str, Any], dedupe: bool = True) -> dict[str, Any] | None:
         """Append a new job to jobs.json AND register it live. Each job is
         keyed by an auto-generated uuid; agents identify jobs in cron_list /
         cron_remove by short id prefix.
 
         Returns the pre-existing job if ``job`` is an EXACT duplicate of one
         already scheduled (same agent/kind/target/message + same-minute time);
-        in that case nothing is added. Returns None when added fresh."""
+        in that case nothing is added. Returns None when added fresh.
+
+        ``dedupe=False`` skips that guard: the calendar keys its jobs by event
+        and reminder, and two events can legitimately remind at one minute."""
         existing = self._read_jobs()
-        dup = next((j for j in existing if self._is_exact_duplicate(j, job)), None)
+        dup = next((j for j in existing if self._is_exact_duplicate(j, job)), None) if dedupe else None
         if dup is not None:
             log.info("scheduler: cron_add rejected exact duplicate of %s", dup.get("id"))
             return dup
@@ -454,6 +495,14 @@ class JobRunner:
         if job.get("enabled", True):
             self._register_job(job)
         return None
+
+    def find_job(self, job_id: str) -> dict[str, Any] | None:
+        """The job a full id or unique short prefix names. Raises if ambiguous."""
+        matches = [j for j in self._read_jobs() if (j.get("id") or "").startswith(job_id)]
+        if len(matches) > 1:
+            ids = ", ".join((j.get("id") or "")[:12] for j in matches)
+            raise ValueError(f"id prefix {job_id!r} is ambiguous: matches {ids}")
+        return matches[0] if matches else None
 
     def remove_job(self, job_id: str) -> dict[str, Any] | None:
         """Remove a single job by id (full uuid or unique short prefix as
@@ -605,9 +654,15 @@ def build_cron_list_tool(runner: JobRunner) -> Tool:
             tz = j.get("tz")
             tz_part = f" tz={tz}" if tz else ""
             deliver = j.get("deliver_to") or "(none)"
-            msg = (j.get("message") or "").strip().replace("\n", " ")
-            if len(msg) > 80:
-                msg = msg[:77] + "..."
+            ref = j.get("calendar")
+            if ref:
+                # Its stored text is only a fallback; say what it belongs to.
+                msg = (f"calendar reminder {ref.get('reminder_id')} on event "
+                       f"{ref.get('event_id')} — change it with calendar_remind")
+            else:
+                msg = (j.get("message") or "").strip().replace("\n", " ")
+                if len(msg) > 80:
+                    msg = msg[:77] + "..."
             lines.append(
                 f"[{jid}] [{agent}] {sched}{tz_part} -> {deliver}{enabled}\n"
                 f"        \"{msg}\""
@@ -633,6 +688,19 @@ def build_cron_remove_tool(runner: JobRunner) -> Tool:
         job_id = (args.get("id") or "").strip()
         if not job_id:
             return "error: id is required (use the short id from cron_list)"
+        try:
+            target = runner.find_job(job_id)
+        except ValueError as e:
+            return f"error: {e}"
+        if target is not None and (ref := target.get("calendar")):
+            cal = runner.calendars.get(target.get("agent"))
+            what = (cal.describe(ref) if cal is not None else None) or (
+                f"calendar reminder {ref.get('reminder_id')} on event {ref.get('event_id')}")
+            return (
+                f"refused: job {target['id'][:8]} is {what}.\n"
+                f"Remove it with calendar_remind(action=\"remove\", "
+                f"event_id=\"{ref.get('event_id')}\", reminder=\"{ref.get('reminder_id')}\")."
+            )
         try:
             removed = runner.remove_job(job_id)
         except Exception as e:

@@ -7,6 +7,15 @@ hostname, IP, username, path, or deployment agent/persona name.
 """
 from __future__ import annotations
 
+import os
+
+# onnxruntime (pulled in by the memory index's embedder) ships Microsoft's 1DS
+# telemetry client, which posts to an external collector. Off before anything
+# can import it: a test suite has no business phoning home, and that request's
+# response arriving during interpreter exit aborted ~5% of runs with
+# "recursive_mutex lock failed" after every test had passed.
+os.environ.setdefault("ORT_DISABLE_TELEMETRY", "1")
+
 import contextlib
 from pathlib import Path
 from typing import Any
@@ -235,6 +244,17 @@ def make_cfg(make_agent_cfg):
         return Config(**d)
 
     return _make
+
+
+@pytest.fixture(autouse=True)
+def fresh_activity():
+    """The process-wide activity list, empty for every test. A test that
+    leaves a tracked task unfinished (its event loop closes under it) would
+    otherwise stay listed for every test after it."""
+    from claw.activity import ACTIVITY
+    ACTIVITY._work.clear()
+    yield
+    ACTIVITY._work.clear()
 
 
 @pytest.fixture(autouse=True)

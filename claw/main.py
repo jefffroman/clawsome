@@ -35,7 +35,9 @@ from claw import logsetup
 from claw.agent import Agent
 from claw.channel.matrix import MatrixChannel
 from claw.config import Config, load
-from claw.voice_http import HttpReplyChannel, VoiceHttpServer
+from claw.activity import ACTIVITY, InflightInterface
+from claw.ingress import EventInterface, Ingress, RecordOnlyChannel
+from claw.voice_http import HttpReplyChannel, VoiceTurn
 from claw.memory import MemoryIndex
 from claw.memory_curate import curate_all_agents
 from claw.ollama import OllamaClient
@@ -81,6 +83,17 @@ async def _serve(cfg: Config) -> int:
     agents: list[Agent] = []
     channels: list[MatrixChannel] = []
 
+    # Mailboxes are shared by every agent; each agent's email_* tools are
+    # built from the permissions it holds (claw.mail).
+    # Local screening of external text (claw/screening.py), shared by every
+    # caller that fences it: web_search, soulseek, /event reports, email.
+    from claw.screening import build_screening
+    screening = build_screening(cfg.screening, systemone)
+    mail = None
+    if cfg.email is not None:
+        from claw.mail.service import build_mail_service
+        mail = build_mail_service(cfg.email, screening)
+
     for ac in cfg.agents:
         log.info("[%s] initializing", ac.id)
         memory = MemoryIndex(ac.id, ac.workspace, cfg.memory_retrieval)
@@ -96,7 +109,7 @@ async def _serve(cfg: Config) -> int:
             log.exception("[%s] initial reindex failed; continuing", ac.id)
         memory_indexes.append(memory)
 
-        tools, skill_catalog = build_agent_registry(cfg, ac.workspace)
+        tools, skill_catalog = build_agent_registry(cfg, ac.workspace, screening)
         transcripts = TranscriptStore(ac.workspace / "transcripts")
         # Subagent sessions are scratch and are reachable only through a live
         # handle. Handles do not survive a restart, so anything left here is
@@ -120,6 +133,8 @@ async def _serve(cfg: Config) -> int:
             job_runner=job_runner,
             remaining_spawn_budget=ac.max_spawn_depth,
             systemone=systemone,
+            mail=mail,
+            screening=screening,
         )
         agents.append(agent)
         agents_by_id[ac.id] = agent
@@ -127,31 +142,70 @@ async def _serve(cfg: Config) -> int:
     for agent, channel in zip(agents, channels):
         await channel.start(agent.handle_inbound)
 
-    # HTTP turn endpoint: claw's transport-decoupled voice inbound. Stood up
-    # when http_api is enabled AND at least one device is configured. A caller
-    # (an external voice stack fronting a thin client, or a client with its own
-    # STT/TTS) POSTs {device_id, endpoint_id, text}; the device resolves to its
-    # bound agent, and the outbound reply routes back via HttpReplyChannel
-    # (resolving the request's future) rather than matrix. claw runs no audio —
-    # mic capture, wake, STT, and TTS live in the external voice stack.
-    voice_http: VoiceHttpServer | None = None
-    if cfg.http_api is not None and cfg.http_api.enabled and cfg.devices:
-        devices = {d.device_id: d for d in cfg.devices}
-        bound_agents = {d.agent for d in cfg.devices}
-        reply_channel = HttpReplyChannel()
-        handlers: dict[str, Any] = {}
-        for agent in agents:
-            if agent.id in bound_agents:
-                agent.register_channel(reply_channel.name, reply_channel)
-                handlers[agent.id] = agent.handle_inbound
-        voice_http = VoiceHttpServer(
+    # Email arrivals: one listener per mailbox with `inbound`, each turning
+    # new mail into a system turn (claw.mail.listener).
+    mail_tasks: list[asyncio.Task] = []
+    if mail is not None:
+        from claw.mail.listener import start_listeners
+        mail_tasks = start_listeners(mail, agents_by_id)
+
+    # claw's HTTP ingress: one server, one interface per kind of caller. Stood
+    # up whenever http_api is enabled — GET /inflight is always mounted.
+    # - GET /inflight (loopback only): the work in progress, which is what a
+    #   restart must wait for — see claw.activity.
+    # - devices: -> POST /voice/turn. An external voice stack (or a client
+    #   with its own STT/TTS) POSTs a transcript and waits; the reply routes
+    #   back via HttpReplyChannel (resolving the request's future), not matrix.
+    #   claw runs no audio.
+    # - sources: -> POST /event. A local service reports what happened; the
+    #   agent takes a turn in the source's own session, and its reply goes to
+    #   RecordOnlyChannel (transcript + log, nobody to send it to).
+    ingress: Ingress | None = None
+    if cfg.http_api is not None and cfg.http_api.enabled:
+        interfaces: list[Any] = [InflightInterface()]
+        if cfg.devices:
+            bound_agents = {d.agent for d in cfg.devices}
+            reply_channel = HttpReplyChannel()
+            handlers: dict[str, Any] = {}
+            for agent in agents:
+                if agent.id in bound_agents:
+                    agent.register_channel(reply_channel.name, reply_channel)
+                    handlers[agent.id] = agent.handle_inbound
+            interfaces.append(VoiceTurn(
+                devices={d.device_id: d for d in cfg.devices},
+                handlers=handlers,
+                reply_channel=reply_channel,
+            ))
+        if cfg.sources:
+            source_agents = {s.agent for s in cfg.sources}
+            record_only = RecordOnlyChannel()
+            event_handlers: dict[str, Any] = {}
+            for agent in agents:
+                if agent.id in source_agents:
+                    agent.register_channel(record_only.name, record_only)
+                    event_handlers[agent.id] = agent.handle_inbound
+            interfaces.append(EventInterface(
+                sources={s.id: s for s in cfg.sources},
+                handlers=event_handlers,
+                origin_handlers={a.id: a.handle_inbound for a in agents},
+                screening=screening,
+            ))
+        # - music.hls -> /hls/…: sets rendered for a remote player (a phone),
+        #   their player page, and its position beacon. See claw.hls.
+        if cfg.music.enabled and cfg.music.hls.enabled:
+            from claw import hls
+            from claw.hls_http import HlsInterface
+            hls_sets = hls.shared(cfg.music.hls)
+            hls_sets.recover()
+            hls_sets.start_reaper()
+            hls_sets.on_failure = hls.failure_reporter(agents_by_id)
+            interfaces.append(HlsInterface(hls_sets))
+        ingress = Ingress(
             bind_host=cfg.http_api.bind_host,
             bind_port=cfg.http_api.bind_port,
-            devices=devices,
-            handlers=handlers,
-            reply_channel=reply_channel,
+            interfaces=interfaces,
         )
-        await voice_http.start()
+        await ingress.start()
 
     # Eagerly recap any session whose last activity was > idle_recap_seconds
     # ago, so the first live turn after boot doesn't pay summarizer latency.
@@ -168,7 +222,9 @@ async def _serve(cfg: Config) -> int:
             log.exception("[%s] boot recap pass raised; continuing", agent.id)
 
     recap_tasks = [
-        asyncio.create_task(_boot_recap(agent), name=f"boot-recap-{agent.id}")
+        ACTIVITY.track_task(
+            asyncio.create_task(_boot_recap(agent), name=f"boot-recap-{agent.id}"),
+            "recap", agent.id, "boot recap of idle sessions")
         for agent in agents
     ]
 
@@ -234,11 +290,18 @@ async def _serve(cfg: Config) -> int:
     job_runner.shutdown()
     for t in recap_tasks:
         t.cancel()
-    if voice_http is not None:
+    if cfg.music.enabled and cfg.music.hls.enabled:
+        from claw import hls
         try:
-            await voice_http.shutdown()
+            # Close open sets, so no phone is left waiting at a live edge.
+            await hls.shared(cfg.music.hls).shutdown()
         except Exception:
-            log.exception("voice HTTP endpoint shutdown raised")
+            log.exception("hls shutdown raised")
+    if ingress is not None:
+        try:
+            await ingress.shutdown()
+        except Exception:
+            log.exception("ingress shutdown raised")
     for channel in channels:
         try:
             await channel.shutdown()
@@ -253,6 +316,12 @@ async def _serve(cfg: Config) -> int:
         rotate_task.cancel()
         try:
             await rotate_task
+        except (asyncio.CancelledError, Exception):
+            pass
+    for task in mail_tasks:
+        task.cancel()
+        try:
+            await task
         except (asyncio.CancelledError, Exception):
             pass
     if curation_task is not None:
@@ -296,7 +365,8 @@ async def _maintenance_loop(
 
             for index in indexes:
                 try:
-                    result = await index.reindex_if_stale()
+                    with ACTIVITY.track("reindex", index.agent_id, "memory reindex"):
+                        result = await index.reindex_if_stale()
                     if result.get("status") == "reindexed":
                         log.info(
                             "[%s] periodic reindex: +%d changed (%s) -%d removed (%s)",
@@ -375,7 +445,8 @@ async def _nightly_curation_loop(agents: list[Agent], cfg: Config) -> None:
                 sleep_s, hour, cfg.tz or "UTC",
             )
             await asyncio.sleep(sleep_s)
-            await curate_all_agents(agents, cfg)
+            with ACTIVITY.track("curation", "*", "nightly memory curation"):
+                await curate_all_agents(agents, cfg)
         except asyncio.CancelledError:
             raise
         except Exception:

@@ -57,7 +57,9 @@ from claw.compaction import (
     will_mid_session_compact,
 )
 from claw.config import AgentConfig, Config
+from claw.fence import FENCE_RULE
 from claw.memory import MemoryIndex
+from claw.activity import ACTIVITY
 from claw.memory_flush import run_memory_flush
 from claw.ollama import OllamaClient
 from claw.sink import ChannelSink, Sink
@@ -66,6 +68,11 @@ from claw.gate import Decision, DecisionGate, build_state, build_tool_handlers
 from claw.systemone import SystemOneClient
 from claw.tools.bluetooth import build_bluetooth_tools
 from claw.tools.music import build_music_tools
+from claw.tools.soulseek import build_soulseek_tools
+from claw.tools.calendar import build_calendar_store, build_calendar_tools
+from claw.tools.email import build_email_tools
+from claw.mail.service import MailService
+from claw.screening import Screening
 from claw.tools.subagent import (
     SubagentSpawner,
     build_subagent_list_tool,
@@ -195,10 +202,16 @@ _THINKING_ANSWER_SEP = "\u200b\n"
 # missed-review turn, the per-turn envelope) that the model already reads as
 # meta without echoing. The row is transcript-only \u2014 never re-sent \u2014 so the
 # user never sees it.
-def _cron_mirror_note(trigger: str) -> str:
+_MIRROR_TRIGGERS = {
+    "cron": "A scheduled (cron) trigger fired with this instruction to you",
+    "email": "An email arrival notice was delivered to you",
+}
+
+
+def _synthetic_mirror_note(channel: str, trigger: str) -> str:
+    what = _MIRROR_TRIGGERS.get(channel, f"A {channel} trigger was delivered to you")
     return (
-        "\u2699\ufe0f System note \u2014 not from the user. A scheduled (cron) trigger fired "
-        "with this instruction to you:\n\n"
+        f"\u2699\ufe0f System note \u2014 not from the user. {what}:\n\n"
         f"{_quote_body(trigger)}\n\n"
         "The assistant message that follows is the response you generated for "
         "that trigger and delivered in this channel. Recorded for context in "
@@ -226,6 +239,8 @@ class Agent:
         spawn_task_id: str | None = None,
         systemone: SystemOneClient | None = None,
         gate: DecisionGate | None = None,
+        mail: MailService | None = None,
+        screening: Screening | None = None,
     ) -> None:
         self.cfg = cfg
         # The optional decision scorer, shared across agents (claw/systemone.py).
@@ -380,6 +395,21 @@ class Agent:
             self.tools["cron_add"] = build_cron_add_tool(self.id, job_runner, cfg.cron.default_deliver_to, cfg.tz)
             self.tools["cron_list"] = build_cron_list_tool(job_runner)
             self.tools["cron_remove"] = build_cron_remove_tool(job_runner)
+        # calendar_* owns its reminders as cron jobs, so it needs the runner
+        # (config validation guarantees cron is enabled). The store registers
+        # with the runner, which renders reminders from it at fire time and has
+        # it reconcile its jobs at start. Top-level only, stripped on spawn.
+        if (
+            job_runner is not None
+            and depth == 0
+            and cfg.calendar is not None
+            and self.id in cfg.calendar.exposed_to
+        ):
+            store = build_calendar_store(
+                cfg.calendar, self.agent_cfg.workspace, self.id, job_runner,
+                cfg.tz, cfg.cron.default_deliver_to)
+            job_runner.calendars[self.id] = store
+            self.tools.update(build_calendar_tools(store, cfg.calendar))
         # bluetooth_* is gated twice: exposed_to (who) and verbs (what), each
         # answering a different question — see BluetoothConfig. Same depth==0
         # rule as cron: the family is stripped on spawn so a subagent cannot
@@ -402,7 +432,29 @@ class Agent:
         # deployment declares that binary once — the music tools need it to wake
         # a speaker whether or not any agent is trusted with the radio itself.
         if depth == 0 and cfg.music.enabled and self.id in cfg.music.exposed_to:
-            self.tools.update(build_music_tools(cfg.music, cfg.bluetooth.binary, self.id, cfg.tz))
+            hls_sets = None
+            if cfg.music.hls.enabled:
+                from claw import hls
+                hls_sets = hls.shared(cfg.music.hls)
+            self.tools.update(build_music_tools(
+                cfg.music, cfg.bluetooth.binary, self.id, cfg.tz,
+                reply_to=self._reply_to, hls_sets=hls_sets))
+        # soulseek_* is a client of a separate daemon; same gating as music.
+        # When this agent also has the library tools, a network search shows
+        # what the library already holds beside what the network offers.
+        if depth == 0 and cfg.soulseek is not None and self.id in cfg.soulseek.exposed_to:
+            music_search = self.tools.get("music_search")
+            library = (
+                (lambda q: music_search.run({"query": q, "scope": "album"}))
+                if music_search is not None else None
+            )
+            self.tools.update(build_soulseek_tools(
+                cfg.soulseek, self.agent_cfg.workspace, library, self._reply_to, screening))
+        # email_*: permissions are per mailbox (claw.mail), so the family is
+        # built from whatever this agent holds; stripped on spawn like the rest.
+        if depth == 0 and mail is not None:
+            self.tools.update(build_email_tools(
+                mail, self.id, self.agent_cfg.workspace, self._reply_to))
 
         # Top-level agents in gate.exposed_to only; forks never get a gate. No
         # scorer means no handlers (config validation guarantees it), so the
@@ -525,7 +577,7 @@ class Agent:
             async with self._flush_lock(sid):
                 try:
                     ok = await asyncio.wait_for(
-                        run_memory_flush(
+                        ACTIVITY.wrap(run_memory_flush(
                             agent_id=self.id,
                             peer_label=self._peer_label_by_sid.get(sid, "?"),
                             ollama=self.ollama,
@@ -536,7 +588,7 @@ class Agent:
                             tools={"append_file": self.tools["append_file"]},
                             reason=reason,
                             tz_name=self.cfg.tz,
-                        ),
+                        ), "flush", self.id, f"{reason} memory flush of {sid}"),
                         timeout=self.cfg.memory_flush.turn_timeout_s,
                     )
                 except asyncio.TimeoutError:
@@ -595,6 +647,9 @@ class Agent:
         # configured language so it's opt-in.
         if self.cfg.language:
             parts.append(f"Always reply in {self.cfg.language}.")
+        # What a fence around external text means (claw/fence.py). Stated
+        # once here, in the stable head, rather than per fenced result.
+        parts.append(FENCE_RULE)
         if self.skill_catalog:
             parts.append(self.skill_catalog)
         # Voice-modality steering: when the turn's modality is "voice", prepend
@@ -652,6 +707,17 @@ class Agent:
             return [row]
         return [*history[:-1], row, history[-1]]
 
+    def _reply_to(self) -> str | None:
+        """The return address of the conversation this turn belongs to, for a
+        local service to echo back in its events (claw.ingress). None outside
+        a turn."""
+        from claw.ingress import make_reply_to
+        from claw.runctx import current_sid
+        if self._active_inbound is None:
+            return None
+        channel, peer_id = self._active_inbound[0], self._active_inbound[1]
+        return make_reply_to(self.id, channel, peer_id, current_sid.get())
+
     def _voice_modality_hint(self, modality: str | None) -> str:
         """The configured voice-modality system note, or "" when the turn
         isn't a voice turn / voice isn't configured / the hint is empty."""
@@ -694,8 +760,11 @@ class Agent:
             k: v for k, v in self.tools.items()
             if k != "subagent_spawn"
             and not k.startswith("cron_")
+            and not k.startswith("calendar_")
             and not k.startswith("bluetooth_")
             and not k.startswith("music_")
+            and not k.startswith("soulseek_")
+            and not k.startswith("email_")
         }
         # Child's spawn budget = min(parent_remaining - 1, persona's own ceiling).
         # Both constraints must hold; whichever is tighter wins. Floored at 0.
@@ -877,7 +946,7 @@ class Agent:
 
     async def _mirror_synthetic_reply(
         self, channel: Channel, peer_id: str, own_sid: str,
-        trigger: str, text: str,
+        trigger: str, text: str, trigger_channel: str = "cron",
     ) -> None:
         """Copy a cron turn's trigger + delivered reply into the human-facing
         session for ``peer_id`` so a later reply from that human has context.
@@ -913,12 +982,12 @@ class Agent:
         target_sid = sid_for_key(key)
         if target_sid == own_sid:
             return
-        note = _cron_mirror_note(trigger)
+        note = _synthetic_mirror_note(trigger_channel, trigger)
         async with self._session_lock(target_sid):
             self.transcripts.append(target_sid, {"role": "user", "content": note})
             self.transcripts.append(target_sid, {"role": "assistant", "content": text})
         log.info(
-            "[%s] mirrored cron reply into primary session %s (from %s)",
+            "[%s] mirrored synthetic reply into primary session %s (from %s)",
             self.id, target_sid, own_sid,
         )
         # Upholds the invariant on _spawn_bg_maintenance_if_needed: this is the
@@ -962,10 +1031,10 @@ class Agent:
         ):
             cmd = parse_command(msg.text, self.cfg.commands.prefix)
             if cmd is not None:
-                asyncio.create_task(
+                ACTIVITY.track_task(asyncio.create_task(
                     self._handle_command(sid, msg, cmd),
                     name=f"cmd-{self.id}-{sid}-{cmd.name or 'help'}",
-                )
+                ), "command", self.id, f"%{cmd.name or 'help'} in {sid}")
                 return  # not enqueued, not transcribed, not sent to the LLM
 
         self._pending_inbound.setdefault(sid, []).append(msg)
@@ -1036,9 +1105,11 @@ class Agent:
                             turn_id = f"{sid}#{secrets.token_hex(4)}"
                             self._inflight_turn[sid] = turn_id
                             try:
-                                await self._process_batch(
-                                    sid, batch, turn_id, channel, sink,
-                                )
+                                with ACTIVITY.track("turn", self.id,
+                                                    f"{channel_name} turn in {sid}"):
+                                    await self._process_batch(
+                                        sid, batch, turn_id, channel, sink,
+                                    )
                             finally:
                                 self._inflight_turn.pop(sid, None)
                                 self._system_emitted_turns.discard(turn_id)
@@ -1120,7 +1191,8 @@ class Agent:
         if sink is None:
             sink = self._sink_for(channel, msgs[0].peer_id)
 
-        # Cron turns are stateless: each scheduled fire is an independent event,
+        # Cron turns (and other stateless synthetics: email arrivals) are
+        # stateless: each scheduled fire is an independent event,
         # so it loads no prior history and writes no transcript of its own.
         # Without this, every cron job delivering to a given target shared one
         # rolling session and each fire answered against the *previous* cron
@@ -1129,7 +1201,7 @@ class Agent:
         # record of the interaction is the mirror into the human-facing session
         # (see _mirror_synthetic_reply). The sid still exists as a lock/drainer
         # handle so cron turns stay concurrent with the human conversation.
-        stateless = msgs[0].channel == "cron"
+        stateless = msgs[0].stateless
 
         # Idle recap — runs at most once per session per process, on the
         # first turn we see. boot_recap_known_sessions() may have already
@@ -1199,8 +1271,10 @@ class Agent:
             )
             if decision.reason != "ineligible":
                 detail = decision.reason
-                if decision.confidence is not None:
-                    detail += f", {decision.choice} @ {decision.confidence:.2f}"
+                if decision.probability is not None:
+                    detail += f", {decision.choice} @ {decision.probability:.2f}"
+                if decision.alone is not None:
+                    detail += f", alone {decision.alone:.3f}"
                 log.info(
                     "[%s:gate:%s] -> %s (%s)", self.id, peer_label,
                     decision.choice if decision.handler else "llm", detail,
@@ -1379,7 +1453,8 @@ class Agent:
         # `body` is the raw trigger prompt(s) (unclobbered — the send text is
         # the separately-named `send_body`); `answer` is the pristine reply.
         if replied and stateless:
-            await self._mirror_synthetic_reply(channel, peer_id, sid, body, answer)
+            await self._mirror_synthetic_reply(channel, peer_id, sid, body, answer,
+                                               msgs[0].channel)
 
         # Close bracket, symmetric with "turn starting". INFO = metadata
         # only (visible under normal operation); the reply snippet is
@@ -1550,12 +1625,12 @@ class Agent:
         if will_mid_session_compact(
             self.cfg, rows_snapshot, overhead_tokens=overhead_tokens
         ):
-            task = asyncio.create_task(
+            task = ACTIVITY.track_task(asyncio.create_task(
                 self._run_bg_compaction(
                     sid, rows_snapshot, overhead_tokens=overhead_tokens,
                 ),
                 name=f"bg-compact-{self.id}-{sid}",
-            )
+            ), "compaction", self.id, f"flush + compaction of {sid}")
             self._bg_compaction[sid] = task
             return "compact"
 
@@ -1567,7 +1642,7 @@ class Agent:
         )
         if grown < self.cfg.memory_flush.periodic_growth_threshold:
             return ""
-        task = asyncio.create_task(
+        task = ACTIVITY.track_task(asyncio.create_task(
             self._run_flush_guarded(
                 sid=sid,
                 full_rows=list(rows_snapshot),
@@ -1575,7 +1650,7 @@ class Agent:
                 mode="bg",
             ),
             name=f"growth-flush-{self.id}-{sid}",
-        )
+        ), "flush", self.id, f"periodic-growth memory flush of {sid}")
         self._bg_compaction[sid] = task
         return "flush"
 

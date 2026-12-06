@@ -93,6 +93,100 @@ curl -s http://127.0.0.1:11502/v1/systemone -H 'Content-Type: application/json' 
 → See [`docs/decisions.md`](decisions.md) for the wire format, the gate, and
 tuning.
 
+### A voice stack
+
+Lets agents answer spoken turns. **Entirely optional:** with no `devices:`, there
+is no voice endpoint. clawsome ships the endpoint, device routing and reply
+steering; the audio side is separate:
+
+- **A voice client** that records, transcribes, calls `POST /voice/turn`, and plays
+  the reply. You build or choose it; the contract is in [Voice](voice.md).
+- **A speech-to-text server** for the client to use.
+- **A text-to-speech server** speaking Wyoming (e.g. wyoming-piper). claw sends
+  only a voice name, so any Wyoming TTS server works.
+- **claw config:** `http_api:` enabled and a `devices:` entry per client.
+
+Quick check, with no audio involved:
+
+```bash
+curl -s http://127.0.0.1:11501/voice/turn -H 'Content-Type: application/json' \
+  -d '{"device_id": "kitchen-box", "text": "What time is it?"}'   # {"reply": ..., "agent_id": ...}
+```
+
+### A text-to-speech server for the DJ
+
+`music_dj` speaks its links through a Wyoming TTS server too: the same one a
+voice stack uses, or one run only for this. Set `music.dj.tts_uri` to it, and
+`music.dj.voice` / `voices` to voice names it serves (a Wyoming `Describe`
+lists them).
+
+### A Soulseek daemon
+
+Backs the `soulseek_*` tools: the agent searches the Soulseek network, downloads,
+and keeps a wishlist; finished downloads land in a staging directory, and
+`music_add` files them into the library. **Entirely optional:** with no
+`soulseek:` block there are no such tools.
+
+clawsome does not speak the Soulseek protocol itself — a separate daemon owns the
+network session, so other users' connections never reach the gateway. It must
+provide the HTTP API the tools call (search, downloads, status, wishlist, staged
+manifests) and POST its events to claw's `/event`, echoing each request's
+`reply_to`. No reference daemon is published; the tool code in
+`claw/tools/soulseek.py` is the authoritative description of the API it calls.
+The `aioslsk` package on PyPI is a workable Python base for one.
+
+What has to be in place:
+
+- **The daemon running**, its API on localhost (default `127.0.0.1:11503`), and its
+  peer port (default 60000) **forwarded on your router** — results arrive as
+  inbound connections. UPnP cannot open a port through a double NAT.
+- **An account name** in its username file. Soulseek registers a new name at its
+  first login; the daemon can generate the password.
+- **ffmpeg** (`ffprobe`) for the daemon's quality check, and an open-file limit
+  well above 256.
+- **claw config:** `http_api:` enabled, a `sources:` entry whose `id` matches the
+  daemon's source id (with per-kind `instructions`), `soulseek:` with
+  `exposed_to`, and `music.staging_dir` set to the daemon's staging directory
+  (readable by the gateway's user). If the library belongs to another user, set
+  `music.add_command` — see
+  [Configuration](configuration.md#adding-to-a-library-another-user-owns).
+
+Quick check:
+
+```bash
+curl -s http://127.0.0.1:11503/health    # {"status": "ok", "logged_in": true, ...}
+```
+
+### Music and Bluetooth (macOS only)
+
+The `music_*` and `bluetooth_*` tools drive the host's own audio hardware, and
+they are macOS-specific: CoreAudio for device volume, launchd for Bluetooth,
+Homebrew binaries for the rest. Everything else in clawsome is platform-neutral.
+With no `music:` / `bluetooth:` block, none of this is needed.
+
+| Needs | For | Configured by |
+|---|---|---|
+| **mpv**, running as its own long-lived service | all playback | `music.mpv_socket`, `music.mpv_binary` |
+| **ffmpeg** / **ffprobe** | ingest (loudness, duration), DJ links, the `hls` output | `music.hls.ffmpeg_binary` for HLS; ingest expects Homebrew's `/opt/homebrew/bin` |
+| **blueutil**, plus a TCC Bluetooth grant | `bluetooth_*`, waking a Bluetooth output | `bluetooth.binary` |
+| **SwitchAudioSource** | restoring the system default output after a Bluetooth connect | `music.switchaudio_binary` |
+| a logged-in **console session** (auto-login on a headless host) | `bluetooth_*` discovery and pairing | — |
+
+**claw never starts mpv.** It connects to an idle mpv holding a JSON IPC socket
+and queues everything there, so the queue and the audio device stay open
+between tracks. Run it under your service manager as the gateway's user, e.g.:
+
+```bash
+mpv --idle=yes --no-video --no-terminal --no-config --audio-display=no \
+    --gapless-audio=yes --volume=100 --volume-max=100 \
+    --input-ipc-server=/path/to/run/mpv.sock
+```
+
+`--volume-max=100` matters: claw applies loudness as per-entry gain and relies
+on mpv never amplifying past unity. The Bluetooth requirements (console session,
+the TCC grant and why an upgrade of blueutil silently breaks it) are explained
+in [Audio](audio.md).
+
 ## Python runtime
 
 - Python ≥ 3.12.
@@ -149,6 +243,8 @@ contract) is the guide for which files go where.
       files saved (mode 0600) for cross-signing.
 - [ ] *(Optional)* A System One decision service running, if `systemone:`
       is configured. Nothing requires one.
+- [ ] *(Optional)* A Soulseek daemon running and logged in, if `soulseek:` is
+      configured, with its peer port forwarded.
 - [ ] `claw.yaml` populated. Every `*_file:` and path key resolves to
       an existing path or a writable parent.
 - [ ] Each agent's `workspace` directory exists and is writable.

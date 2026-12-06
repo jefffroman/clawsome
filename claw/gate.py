@@ -4,10 +4,23 @@ Every human turn (matrix or voice) passes through here before the LLM sees it.
 The gate asks a System One decision scorer one question: *which registered
 direct handler, if any, fully handles this message?* The options are the
 handlers' own descriptions plus ``none``. A handler runs only if it is the
-scorer's pick with at least ``min_confidence``; everything else — ``none``,
-an unsure pick, a scorer that is down or slow — goes to the LLM exactly as it
-would without a gate. The gate can only ever *remove* an LLM turn, never
-change one.
+scorer's pick with probability at least ``min_probability`` *and* the message
+read on its own — no conversation — does not rule it out (gives it less than
+``veto_probability``); everything else — ``none``, an unsure pick, a veto, a
+scorer that is down or slow — goes to the LLM exactly as it would without a
+gate. The gate can only ever *remove* an LLM turn, never change one.
+
+Why two reads. Context is what lets a terse follow-up route ("next", "keep
+going", "who is this?" mean nothing alone), but it also lets the topic of the
+conversation answer for the message: a "thank you" right after a stop reads as
+another stop. The message alone is the opposite — it misses the terse ones but
+is rarely fooled — so it serves as a veto, not a second vote: it only has to
+not rule the pick out. The bar is the pick's own probability, not a measure of
+the whole distribution, so adding handlers does not raise it.
+
+Speaker names are left out of what the scorer reads. Who asked does not change
+what a request means, and a name (or, for voice, a device label) is only words
+for the scorer to be distracted by.
 
 A direct handler picks; it never extracts. The scorer returns a choice among
 options it was given, not text, so a handler's action must be fixed or chosen
@@ -22,11 +35,12 @@ from __future__ import annotations
 
 import logging
 import random
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Protocol
 
 from claw.channel.base import InboundMessage
-from claw.channel.envelope import strip_inbound_envelope
+from claw.channel.envelope import _sanitize_header_part, strip_inbound_envelope
 from claw.config import GateConfig, GateHandlerConfig
 from claw.gate_replies import REPLY_FUNCTIONS
 from claw.systemone import SystemOneClient
@@ -71,12 +85,10 @@ class DirectHandler(Protocol):
     as the implementation. ``handle`` performs the action and returns the
     reply text, which is delivered and recorded exactly like an LLM reply — or
     ``None`` to decline, sending the turn to the LLM with nothing written.
-    ``min_confidence`` (optional; None = the gate's) is this handler's bar.
     """
 
     id: str
     description: str
-    min_confidence: float | None
 
     async def handle(self, ctx: "GateContext") -> str | None: ...
 
@@ -88,7 +100,8 @@ class GateContext:
     msgs: list[InboundMessage]
     # The combined message body as the user wrote it (no envelope).
     text: str
-    # What the scorer saw: prior user/assistant messages plus this one.
+    # What the scorer saw: prior user/assistant messages plus this one,
+    # speaker names left out.
     state: list[dict[str, str]]
 
 
@@ -98,14 +111,18 @@ class Decision:
 
     ``handler`` set means "answer directly"; ``None`` means the LLM answers.
     ``reason`` is one of: ``ineligible`` (not a human turn), ``no-handlers``,
-    ``none`` (the scorer picked no handler), ``low-confidence``,
+    ``none`` (the scorer picked no handler), ``below-bar`` (picked under
+    ``min_probability``), ``vetoed`` (the message alone ruled the pick out),
     ``scorer-error``, ``chosen``.
+    ``probability`` is the pick's probability in context; ``alone`` its
+    probability with the message read alone (None when that read was not made).
     """
 
     handler: DirectHandler | None
     reason: str
     choice: str | None = None
-    confidence: float | None = None
+    probability: float | None = None
+    alone: float | None = None
     ctx: GateContext | None = field(default=None, compare=False)
 
 
@@ -132,7 +149,6 @@ class ToolHandler:
         self.cfg = cfg
         self.id = cfg.id
         self.description = cfg.description
-        self.min_confidence = cfg.min_confidence
         self._tools = tools
         self._tool = tools[cfg.tool]
 
@@ -220,17 +236,38 @@ def eligible(msgs: list[InboundMessage]) -> bool:
         len(msgs) == 1
         and msgs[0].channel in ELIGIBLE_CHANNELS
         and not msgs[0].is_subagent_completion
+        and not msgs[0].is_event
     )
+
+
+def _strip_speaker(row: str) -> str:
+    """A transcript user row without its envelope and its speaker prefix.
+
+    The agent writes a user row as ``[<channel> <sender> … <date>] <sender>:
+    <text>``; the prefix is dropped only when it names the sender in that
+    row's own header, so text that merely contains a colon is left alone.
+    """
+    body = strip_inbound_envelope(row)
+    if body == row:
+        return body
+    header = row[: len(row) - len(body)]
+    name, sep, rest = body.partition(": ")
+    if sep and name and f" {_sanitize_header_part(name)} " in header:
+        return rest
+    return body
 
 
 def build_state(
     rows: list[dict[str, Any]], current: str, context_turns: int,
+    *, speakers: bool = True,
 ) -> list[dict[str, str]]:
     """The last ``context_turns`` user/assistant messages, then ``current``.
 
     Tool traffic (tool rows, assistant rows that only carry tool_calls) and
     synthetic user-slot notes are dropped, and envelopes are stripped, so the
     scorer reads the conversation as the people in it had it.
+    ``speakers=False`` also drops each user row's ``<sender>: `` prefix; the
+    caller then passes ``current`` without one.
     """
     history: list[dict[str, str]] = []
     for row in rows:
@@ -243,7 +280,8 @@ def build_state(
         if role == "user":
             if content.startswith(_SYNTHETIC_PREFIXES):
                 continue
-            content = strip_inbound_envelope(content)
+            content = (strip_inbound_envelope(content) if speakers
+                       else _strip_speaker(content))
         history.append({"role": role, "content": content})
     kept = history[-context_turns:] if context_turns > 0 else []
     return kept + [{"role": "user", "content": current}]
@@ -275,26 +313,50 @@ class DecisionGate:
         if not self.handlers:
             return Decision(None, "no-handlers")
 
-        state = build_state(load_history(), text, self.cfg.context_turns)
+        # Eligible means exactly one message, so its own text is the request
+        # without the speaker prefix the combined body carries.
+        state = build_state(load_history(), msgs[0].text, self.cfg.context_turns,
+                            speakers=False)
         ctx = GateContext(agent_id=agent_id, sid=sid, msgs=msgs, text=text, state=state)
-        criteria = {hid: h.description for hid, h in self.handlers.items()}
-        criteria[NONE] = _NONE_DESCRIPTION
+        deadline = time.monotonic() + self.cfg.timeout_s
         try:
-            answers = await self.client.ask(state, {_QUESTION: {
-                "type": "choice", "instructions": _INSTRUCTIONS, "criteria": criteria,
-            }}, timeout_s=self.cfg.timeout_s)
-            answer = answers[_QUESTION]
-            choice, confidence = answer["choice"], float(answer["confidence"])
+            probs = await self._ask(state, deadline)
         except Exception as e:  # noqa: BLE001 — fail open, whatever went wrong
             log.warning("[%s] gate scorer failed, passing through: %r", agent_id, e)
             return Decision(None, "scorer-error", ctx=ctx)
 
+        choice = max(probs, key=probs.get) if probs else NONE
+        p = probs.get(choice, 0.0)
         if choice == NONE or choice not in self.handlers:
-            return Decision(None, "none", choice=choice, confidence=confidence, ctx=ctx)
-        handler = self.handlers[choice]
-        floor = getattr(handler, "min_confidence", None)
-        if confidence < (self.cfg.min_confidence if floor is None else floor):
-            return Decision(None, "low-confidence", choice=choice,
-                            confidence=confidence, ctx=ctx)
-        return Decision(handler, "chosen", choice=choice,
-                        confidence=confidence, ctx=ctx)
+            return Decision(None, "none", choice=choice, probability=p, ctx=ctx)
+        if p < self.cfg.min_probability:
+            return Decision(None, "below-bar", choice=choice, probability=p, ctx=ctx)
+
+        # The veto: the message read alone. Asked only for a pick that cleared
+        # the bar, so a turn bound for the LLM costs one read, not two. With no
+        # context the first read already was the message alone.
+        alone = None
+        if self.cfg.veto_probability > 0 and len(state) > 1:
+            try:
+                alone = (await self._ask(state[-1:], deadline)).get(choice, 0.0)
+            except Exception as e:  # noqa: BLE001
+                log.warning("[%s] gate veto read failed, passing through: %r", agent_id, e)
+                return Decision(None, "scorer-error", choice=choice, probability=p, ctx=ctx)
+            if alone < self.cfg.veto_probability:
+                return Decision(None, "vetoed", choice=choice, probability=p,
+                                alone=alone, ctx=ctx)
+        return Decision(self.handlers[choice], "chosen", choice=choice,
+                        probability=p, alone=alone, ctx=ctx)
+
+    async def _ask(self, state: list[dict[str, str]], deadline: float) -> dict[str, float]:
+        """Every option's probability for one state, within what is left of the
+        gate's deadline — two reads share one ``timeout_s``, it is not per read."""
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("gate deadline spent before the veto read")
+        criteria = {hid: h.description for hid, h in self.handlers.items()}
+        criteria[NONE] = _NONE_DESCRIPTION
+        answers = await self.client.ask(state, {_QUESTION: {
+            "type": "choice", "instructions": _INSTRUCTIONS, "criteria": criteria,
+        }}, timeout_s=remaining)
+        return {k: float(v) for k, v in answers[_QUESTION]["probabilities"].items()}

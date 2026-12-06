@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -267,6 +268,36 @@ class CronConfig:
 
 
 @dataclass(frozen=True)
+class CalendarConfig:
+    """The ``calendar_*`` tools: events in a per-agent file, with reminders the
+    calendar schedules, owns and keeps in step with its events.
+
+    Absent block = no calendar tools. Reminders are one-shot jobs in the cron
+    scheduler, so a calendar needs ``cron.enabled``; a calendar reminder's job
+    carries a back-reference to its event and is changed only through the
+    calendar (``cron_remove`` refuses it and names the call that works).
+
+    A reminder is stored as an *offset* from its event (``before: "2h"``) or an
+    absolute time, so moving an event moves its reminders; every date
+    computation happens here, in the event's own zone, never in the model.
+    """
+    exposed_to: tuple[str, ...] = ()
+    # Relative to the agent's workspace.
+    file: str = "calendar/events.json"
+    # Default zone for new events and for display. None = the gateway's ``tz``.
+    tz: str | None = None
+    # Who a reminder's reply goes to. None = ``cron.default_deliver_to``.
+    deliver_to: str | None = None
+    # Applied when an add names no reminders. ``[]`` on the call means none.
+    default_reminders: tuple[str, ...] = ("1d", "1h")
+    # An all-day event has no hour of its own, so its offsets count back from
+    # ``all_day_at`` on its first day; "1h" before a birthday is rarely wanted.
+    default_reminders_all_day: tuple[str, ...] = ("1d",)
+    all_day_at: str = "09:00"
+    default_duration_min: int = 60
+
+
+@dataclass(frozen=True)
 class BluetoothConfig:
     """Agent-facing control of the host's Bluetooth radio (macOS, via blueutil).
 
@@ -294,6 +325,96 @@ class BluetoothConfig:
     # ~10s (power, connect), so this is a backstop against a wedged radio, not
     # a tuning knob.
     timeout_s: float = 90.0
+
+
+@dataclass(frozen=True)
+class SoulseekConfig:
+    """An optional Soulseek daemon the ``soulseek_*`` tools talk to.
+
+    The daemon is a separate process that owns the network session, so other
+    Soulseek users never reach the gateway; these tools only call its localhost
+    API. Absent block = no ``soulseek_*`` tools. The daemon reports downloads
+    and wishlist matches back through the ingress (``sources:``), which is
+    configured separately.
+    """
+    base_url: str = "http://127.0.0.1:11503"
+    exposed_to: tuple[str, ...] = ()
+    # Each call states its own deadline. A search waits while the daemon
+    # collects replies from the network (seconds), so it gets far longer than
+    # the plain calls.
+    search_timeout_s: float = 60.0
+    call_timeout_s: float = 15.0
+
+
+MAIL_PERMISSIONS = ("list", "read", "send")
+
+
+@dataclass(frozen=True)
+class MailInboundConfig:
+    """Arrival turns for one mailbox: each new message starts a stateless
+    system turn for ``agent`` (sender and subject only, never the body), whose
+    reply is delivered to ``deliver_to`` — a channel peer (Matrix MXID or room
+    id), exactly like a cron job's. A reply in a thread the agent started from
+    a conversation goes back to that conversation instead."""
+    agent: str
+    deliver_to: str
+
+
+@dataclass(frozen=True)
+class MailboxConfig:
+    """One mailbox the ``email_*`` tools can reach.
+
+    ``backend`` names the service plugin (``claw.mail.backend.BACKENDS``).
+    ``agents`` maps agent id → the permissions it holds here, a subset of
+    ``list`` / ``read`` / ``send``. A mailbox whose credentials cannot be read
+    is kept, not dropped: agents see it, and why it cannot be used.
+    """
+    name: str
+    backend: str
+    address: str
+    credentials_file: Path
+    agents: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    inbound: MailInboundConfig | None = None
+
+
+@dataclass(frozen=True)
+class MailConfig:
+    """The optional ``email:`` block. Absent = no ``email_*`` tools.
+
+    Mailbox order matters: an agent's default mailbox (when a tool call names
+    none) is the first one it holds any permission on.
+    """
+    mailboxes: tuple[MailboxConfig, ...] = ()
+    # Handles, arrivals already announced, and which conversation started
+    # each thread. State, not cache: keep it where backups reach.
+    state_file: Path = Path("~/.claw/mail/state.db")
+    # Where email_attachment saves files, relative to the agent's workspace.
+    attachments_dir: str = "downloads/email"
+
+
+@dataclass(frozen=True)
+class ScreeningConfig:
+    """Local screening of external text for instructions aimed at an AI
+    (claw/screening.py). Advisory: a score is shown beside the content, it
+    never blocks anything, and any failure means no score (fail open).
+
+    ``classifier`` names the implementation (``claw.screening.SCREENERS``).
+    ``sources`` maps a fence source (``email``, ``web_search``, ``soulseek``,
+    an event source id, …) to that classifier's threshold FOR that source; a
+    source not listed is not screened. Thresholds are measured per source
+    and per classifier — never copied from one to another.
+    """
+    classifier: str = "systemone"
+    sources: dict[str, float] = field(default_factory=dict)
+    # The deadline for one piece of text (all its windows), stated by this
+    # caller like every other System One user's. A caller with less time may
+    # narrow it (the /event path does), never widen it.
+    timeout_s: float = 10.0
+    # Long text is scored in windows and the highest score kept. Past
+    # max_windows (~52K chars at the defaults; ~0.2 s a window), windows are
+    # spread evenly and the result reports partial coverage.
+    window_chars: int = 1500
+    max_windows: int = 40
 
 
 @dataclass(frozen=True)
@@ -358,9 +479,6 @@ class GateHandlerConfig:
     expect: str | None = None
     reply: GateReplyConfig | None = None
     outcomes: dict[str, GateReplyConfig] = field(default_factory=dict)
-    # Overrides the gate's min_confidence for this handler (e.g. higher for a
-    # destructive action).
-    min_confidence: float | None = None
 
 
 @dataclass(frozen=True)
@@ -380,11 +498,18 @@ class GateConfig:
     """
     enabled: bool = False
     exposed_to: tuple[str, ...] = ()
-    # A handler runs only when the scorer picks it with at least this
-    # confidence (1 - normalised entropy), unless the handler sets its own.
-    # Below it, the LLM answers: a needless LLM turn costs seconds, a wrong
-    # handler does the wrong thing.
-    min_confidence: float = 0.8
+    # A handler runs only when the scorer, reading the conversation, gives it
+    # at least this probability. Below it, the LLM answers: a needless LLM
+    # turn costs seconds, a wrong handler does the wrong thing. The pick's own
+    # probability, not a measure of the whole distribution (an entropy-based
+    # confidence fell as handlers were added, whatever the pick).
+    min_probability: float = 0.85
+    # ...and the message read alone, with no conversation, still gives the
+    # pick at least this. It is a veto, not a second vote: a terse follow-up
+    # ("next") scores low but not near zero alone, while a remark the
+    # conversation's topic made look like a command ("thanks" after a stop)
+    # scores near zero. 0 disables the second read.
+    veto_probability: float = 0.05
     # How many prior user/assistant messages (tool traffic and synthetic
     # notes excluded) the scorer sees with the new message, so a short
     # follow-up ("skip this one") can be read in context.
@@ -410,10 +535,16 @@ class MusicOutput:
     no connect step. It is never null-for-none: an output that is reachable
     unconditionally and one that must be woken are different kinds of thing, and
     the difference is whether the key is there.
+
+    ``kind`` is ``speaker`` (the default: a device the gateway's mpv plays
+    through) or ``hls`` — not a device at all but a stream rendered for a
+    remote player (a phone), see :class:`HlsConfig`. Only a speaker has an
+    ``mpv_device``, a device volume or a Bluetooth address.
     """
     id: str
     name: str
-    mpv_device: str
+    mpv_device: str = ""
+    kind: str = "speaker"
     # Diagnostics and the SwitchAudioSource default-output dance. Never matched
     # against; mpv_device is the identity.
     coreaudio_name: str = ""
@@ -433,35 +564,31 @@ class MusicOutput:
 class DjConfig:
     """Speech between the songs: what the DJ sounds like, and how loud.
 
-    Rendered by the **Piper CLI**, not by wyoming-piper. That is the whole
-    reason these settings can exist at all: ``length_scale`` is a daemon CLI
-    flag, so a streaming voice path has one global rate shared by every device,
-    and a per-device rate would need a second piper daemon on its own port. A
-    file render goes nowhere near the daemon, so every knob below is
-    an argument to a subprocess and independent of how an agent sounds when it
-    answers out loud.
+    Rendered by a **Wyoming TTS server** with named voices (clawsome-tts, or
+    any Wyoming TTS server, whose voice names are then its own). How a voice sounds — speaker, pace, respellings — belongs to
+    the server's voice profile; the DJ sends only a name, so the DJ and an
+    agent's spoken replies can share one server and still sound different.
 
-    Independent on purpose: a later change to the desktop voice should not drag
-    the DJ along with it, and vice versa.
+    ``voices`` is the menu offered to the agent, by name with a one-line
+    description; ``voice`` is the one used when it does not pick.
     """
     enabled: bool = False
-    # The Piper CLI and the voice it speaks in. Point both at an existing Piper
-    # install — typically the same one a voice stack already uses, declared once
-    # in the deployment so the two cannot drift.
-    piper_binary: Path = Path("/opt/homebrew/var/claw/voice/venv/bin/piper")
-    voice_model: Path = Path(
-        "/opt/homebrew/var/claw/voice/models/piper/en_US-joe-medium.onnx"
-    )
+    # The Wyoming TTS server, e.g. tcp://127.0.0.1:10201. Required when enabled.
+    tts_uri: str | None = None
+    # The default DJ voice — must be one of `voices`.
+    voice: str | None = None
+    # name -> description, as offered to the agent. Every name must be a voice
+    # the server has; an unknown one is refused at render time by the server.
+    voices: dict[str, str] = field(default_factory=dict)
     # Regenerable cache, so the runtime dir with the socket — NOT ~claw/.claw,
     # where library.db lives because it cannot be rebuilt from the files.
     render_dir: Path = Path("/opt/homebrew/var/claw/music/dj")
-
-    # -- synthesis (piper flags) --
-    # Phoneme duration: 1.0 native, <1 faster. The daemon's global --length-scale
-    # does not apply here.
-    length_scale: float = 1.0
-    # Silence Piper leaves after each sentence, in seconds.
-    sentence_silence: float = 0.3
+    # Bound on a set's OPENING link, which playback waits on: a backstop
+    # against a wedged server, not a budget. A later link may take as long as
+    # the set's music ahead of it runs (track durations, less a margin), never
+    # less than this — a busy GPU can slow TTS tenfold, and a flat figure then
+    # dropped links that had minutes of music to spare.
+    render_timeout_s: float = 60.0
 
     # -- loudness --
     # Soft-clip drive (ffmpeg asoftclip=type=tanh:param=N), the same curve as
@@ -477,11 +604,11 @@ class DjConfig:
     # to grit on a real speaker, well before anything clips.
     drive: float = 1.0
     # Where a link sits against the music, in LUFS, measured on the finished
-    # clip. None = the flat Piper render's own level (~-20 LUFS), untouched. A
-    # louder render is cut to it; a quieter one is raised toward it only as far
-    # as max_true_peak_dbfs allows — the music's rule, with no limiter. Also
-    # evens out Piper's line-to-line spread (~3 LU). Set, it pins the level,
-    # so drive stays timbre only without being cut back to flat first.
+    # clip. None = the flat render's own level, untouched. A louder render is
+    # cut to it; a quieter one is raised toward it only as far as
+    # max_true_peak_dbfs allows — the music's rule, with no limiter. Also
+    # evens out the line-to-line spread. Set, it pins the level, so drive
+    # stays timbre only without being cut back to flat first.
     target_lufs: float | None = None
     # Ceiling on the rendered clip's true peak, in dBFS. This is the one
     # loudness assertion worth making automatically, because it is on the axis
@@ -494,14 +621,14 @@ class DjConfig:
     pad_ms: int = 250
     # Clips are resampled to match the library so the gapless path does not have
     # to reopen the audio device between an entry and a track, which on the
-    # Bluetooth link is audible. Piper renders 22050 mono; the collection is
-    # overwhelmingly 44100 stereo.
+    # Bluetooth link is audible. TTS renders mono at 16-24 kHz; a collection
+    # is typically 44100 stereo.
     sample_rate: int = 44100
     channels: int = 2
 
     # -- housekeeping --
-    # A run sheet longer than this is a mistake, not a set: cost scales with
-    # speech seconds, and a model that wants twenty links has misread the room.
+    # A run sheet with more links than this is a mistake, not a set: a model
+    # that wants twenty links has misread the room.
     max_links: int = 12
     # How long an abandoned session's clips survive. Matches the tool-results
     # spool sweep, for the same reason: a queue that got replaced leaves its
@@ -584,6 +711,38 @@ class CandidatesConfig:
 
 
 @dataclass(frozen=True)
+class HlsConfig:
+    """Sets rendered to HLS for a player that is not on this machine.
+
+    One ffmpeg encoder per set, fed one continuous PCM stream (so joins are
+    gapless and the loudness policy is baked in), writing a growing ``EVENT``
+    playlist under ``dir/<id>/``, served by the gateway's ingress under
+    ``/hls/``. The remote player's own controls run the set; the gateway never
+    commands it, and learns where it is only from the page's beacon.
+
+    ``base_url`` is how the *player* reaches the ingress (the gateway cannot
+    know which of its addresses that is); links in replies are built from it.
+    """
+    enabled: bool = False
+    dir: Path = Path("/opt/homebrew/var/claw/music/hls")
+    base_url: str = ""
+    # The player page's <title> and heading.
+    title: str = "Radio"
+    ffmpeg_binary: Path = Path("/opt/homebrew/bin/ffmpeg")
+    bitrate: str = "256k"
+    segment_s: float = 6.0
+    # Sets older than this are removed when a new one starts.
+    keep_days: float = 7.0
+    # An open set is closed (ENDLIST written) once everything is fed and the
+    # player is within this much of the end of it, so it plays out cleanly...
+    close_margin_s: float = 90.0
+    # ...or once no beacon has arrived for this long: nobody is listening.
+    idle_close_s: float = 900.0
+    # A beacon older than this means the player is not (known to be) playing.
+    beacon_stale_s: float = 20.0
+
+
+@dataclass(frozen=True)
 class MusicConfig:
     """Local music playback through a long-lived mpv held open on an IPC socket.
 
@@ -624,15 +783,33 @@ class MusicConfig:
     # Past this the tool refuses and says why; it never falls back to another
     # speaker, because audio arriving from the wrong room is worse than silence.
     connect_timeout_s: float = 15.0
+    # Where finished downloads wait to be added (``st:`` handles). Unset = no
+    # music_add tool.
+    staging_dir: Path | None = None
+    # How music_add copies into the library. Empty = a direct copy (the gateway
+    # user owns the library). Otherwise a command run as ``[*add_command, src,
+    # dest_relative_to_library_root]`` — e.g. a privileged helper that copies
+    # into a library the gateway user may only read, and re-checks every path.
+    add_command: tuple[str, ...] = ()
     loudness: LoudnessConfig = field(default_factory=LoudnessConfig)
     candidates: CandidatesConfig = field(default_factory=CandidatesConfig)
     outputs: tuple[MusicOutput, ...] = ()
     # Absent block = no DJ tool, the same way an absent music block means no
     # music tools at all.
     dj: DjConfig = field(default_factory=DjConfig)
+    hls: HlsConfig = field(default_factory=HlsConfig)
 
     def by_id(self, output_id: str) -> "MusicOutput | None":
         return next((o for o in self.outputs if o.id == output_id), None)
+
+    @property
+    def speakers(self) -> "tuple[MusicOutput, ...]":
+        """The outputs mpv plays through (everything but an ``hls`` output)."""
+        return tuple(o for o in self.outputs if o.kind == "speaker")
+
+    @property
+    def hls_output(self) -> "MusicOutput | None":
+        return next((o for o in self.outputs if o.kind == "hls"), None)
 
     @property
     def default_output(self) -> "MusicOutput | None":
@@ -829,14 +1006,18 @@ class VoiceServiceConfig:
 
 @dataclass(frozen=True)
 class HttpApiConfig:
-    """claw's HTTP turn endpoint (``claw.voice_http``).
+    """claw's HTTP ingress (``claw.ingress``): one server, one route per
+    interface.
 
-    A transport-agnostic inbound: a caller POSTs ``{device_id, endpoint_id,
-    text}`` and gets ``{reply, agent_id}`` back. Used both by an external voice
-    stack (fronting a thin client that can't do STT/TTS) and directly by a
-    client that does its own STT/TTS. Decoupled from voice: it only needs
-    ``devices:`` for routing/identity; the voice modality hint applies when the
-    resolved endpoint's ``type`` is ``"voice"``.
+    - ``POST /voice/turn`` (``claw.voice_http``), when ``devices:`` are
+      configured: a caller POSTs ``{device_id, endpoint_id, text}`` and waits
+      for ``{reply, agent_id}``.
+    - ``POST /event``, when ``sources:`` are configured: a local service POSTs
+      ``{source, kind, id, text}`` and gets 202 at once; the agent's turn runs
+      in the source's session with no reply channel.
+
+    Either way the caller only says who it is and what happened. The agent,
+    the session and the modality come from this config, keyed by that identity.
     """
     enabled: bool = False
     # Binds ``0.0.0.0`` so a remote client can reach it over the network, not
@@ -865,6 +1046,29 @@ class DeviceConfig:
     name: str
     agent: str
     endpoints: tuple[EndpointConfig, ...]
+    # The session this device's turns fold into. Every device defaults to the
+    # shared "home" session, so a household's devices share one transcript.
+    session: str = "home"
+
+
+@dataclass(frozen=True)
+class SourceConfig:
+    """A local service that reports events to an agent over ``POST /event``.
+
+    Events land in ``session`` as ordinary turns of ``agent``. Nothing replies
+    to the caller: the agent's answer is recorded in that session's transcript
+    and the log, and the agent acts through its tools. ``id`` is what the
+    caller states as ``source``; an unconfigured source is refused.
+
+    ``instructions`` maps an event ``kind`` to what the agent should do about
+    it, and is prepended to every event of that kind. It lives here, not in the
+    caller, because the caller reports what happened and should not need to
+    know this gateway's tools. A kind with no entry arrives as the bare report.
+    """
+    id: str
+    agent: str
+    session: str
+    instructions: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -945,9 +1149,11 @@ class Config:
     # path, where TTS can't read non-Latin output and renders it as garbage.
     # ``None`` = no language steering.
     language: str | None = None
-    # Claw-side voice config (modality hint). ``None`` = no voice steering; a
-    # voice turn still works, it just gets no speakable-reply hint.
-    voice: VoiceServiceConfig | None = None
+    # Claw-side voice config (modality hint). Always present: with no `voice:`
+    # block a voice turn gets the default speakable-reply hint, because a voice
+    # device configured without one would otherwise have markdown read aloud.
+    # `voice: {modality_hint: ""}` turns the hint off.
+    voice: VoiceServiceConfig = field(default_factory=lambda: VoiceServiceConfig())
     # claw's HTTP turn endpoint (for external voice stacks + direct clients).
     # ``None`` / disabled = not stood up.
     http_api: HttpApiConfig | None = None
@@ -955,6 +1161,16 @@ class Config:
     # gateway, a box Hello) resolves to one of these → its ``agent`` answers,
     # and the matching endpoint supplies identity + modality.
     devices: tuple[DeviceConfig, ...] = ()
+    # Local services reporting events (``POST /event``), keyed by ``id``.
+    sources: tuple[SourceConfig, ...] = ()
+    # Optional Soulseek daemon. ``None`` = no soulseek_* tools.
+    soulseek: SoulseekConfig | None = None
+    # Optional calendar. ``None`` = no calendar_* tools.
+    calendar: CalendarConfig | None = None
+    # Optional mailboxes. ``None`` = no email_* tools.
+    email: MailConfig | None = None
+    # Optional local screening of external text. ``None`` = none.
+    screening: ScreeningConfig | None = None
     # Optional decision scorer. ``None`` = none configured; every user of it
     # must then fall back to its no-scorer behaviour (see SystemOneConfig).
     systemone: SystemOneConfig | None = None
@@ -967,6 +1183,11 @@ def load(path: Path | str) -> Config:
     cfg = _parse(raw)
     _validate_can_spawn(cfg)
     _validate_voice(cfg)
+    _validate_sources(cfg)
+    _validate_soulseek(cfg)
+    _validate_calendar(cfg)
+    _validate_email(cfg)
+    _validate_screening(cfg)
     _validate_music(cfg)
     _validate_smart_retrieval(cfg)
     _validate_gate(cfg)
@@ -1029,11 +1250,58 @@ def _validate_voice(cfg: "Config") -> None:
             )
 
 
-def _parse_voice_service(d: dict[str, Any] | None) -> VoiceServiceConfig | None:
-    if not d:
-        return None
+def _validate_soulseek(cfg: "Config") -> None:
+    if cfg.soulseek is None:
+        return
+    agent_ids = {ac.id for ac in cfg.agents}
+    unknown = [a for a in cfg.soulseek.exposed_to if a not in agent_ids]
+    if unknown:
+        raise ValueError(f"soulseek.exposed_to names unknown agent(s) {unknown}; "
+                         f"known agents: {sorted(agent_ids)}")
+    for k in ("search_timeout_s", "call_timeout_s"):
+        if getattr(cfg.soulseek, k) <= 0:
+            raise ValueError(f"soulseek.{k} must be positive")
+
+
+def _validate_sources(cfg: "Config") -> None:
+    """Every source names a real agent, ids are unique, and no session is fed
+    by both a device and a source.
+
+    The last rule is load-bearing: an agent session pins its reply channel to
+    whichever message starts its drainer, and a coalesced batch takes channel
+    and peer from its first message — so a voice turn sharing a session with
+    events could have its reply routed nowhere and time out.
+    """
+    agent_ids = {ac.id for ac in cfg.agents}
+    seen: set[str] = set()
+    for src in cfg.sources:
+        if src.agent not in agent_ids:
+            raise ValueError(
+                f"source {src.id!r} binds to unknown agent {src.agent!r}; "
+                f"known agents: {sorted(agent_ids)}")
+        if not src.id or not src.session:
+            raise ValueError("every source needs a non-empty id and session")
+        if src.id in seen:
+            raise ValueError(f"source {src.id!r} is configured twice")
+        seen.add(src.id)
+    device_sessions = {(d.agent, d.session) for d in cfg.devices}
+    for src in cfg.sources:
+        if (src.agent, src.session) in device_sessions:
+            raise ValueError(
+                f"source {src.id!r} and a device share session {src.session!r} "
+                f"of agent {src.agent!r}; give the source its own session")
+
+
+def _parse_voice_service(d: dict[str, Any] | None) -> VoiceServiceConfig:
+    """Absent, empty or partial all mean the defaults for what is not set —
+    never "no hint": only an explicit `modality_hint: ""` disables it."""
+    d = d or {}
+    unknown = set(d) - {"modality_hint"}
+    if unknown:
+        raise ValueError(f"voice: unknown key(s) {sorted(unknown)}; the only voice "
+                         "setting is modality_hint (audio belongs to the voice stack)")
     return VoiceServiceConfig(
-        **({"modality_hint": d["modality_hint"]} if "modality_hint" in d else {}),
+        **({"modality_hint": str(d["modality_hint"] or "")} if "modality_hint" in d else {}),
     )
 
 
@@ -1061,7 +1329,26 @@ def _parse_devices(d: list[dict[str, Any]] | None) -> tuple[DeviceConfig, ...]:
             name=spec["name"],
             agent=spec["agent"],
             endpoints=endpoints,
+            session=spec.get("session", "home"),
         ))
+    return tuple(out)
+
+
+def _parse_sources(d: list[dict[str, Any]] | None) -> tuple[SourceConfig, ...]:
+    """Strict: an unknown key raises (a typo'd ``session`` must not silently
+    route a service's events somewhere else)."""
+    if not d:
+        return ()
+    out = []
+    for spec in d:
+        spec = dict(spec)
+        instr = spec.get("instructions") or {}
+        if not isinstance(instr, dict) or not all(
+                isinstance(k, str) and isinstance(v, str) for k, v in instr.items()):
+            raise ValueError(f"source {spec.get('id')!r}: instructions must map "
+                             f"event kinds to text")
+        spec["instructions"] = dict(instr)
+        out.append(SourceConfig(**spec))
     return tuple(out)
 
 
@@ -1085,7 +1372,10 @@ def _parse(d: dict[str, Any]) -> Config:
             max_instances_per_job=d["cron"].get("max_instances_per_job", 1),
             exposed_to=tuple(d["cron"].get("exposed_to", ())),
             default_deliver_to=d["cron"].get("default_deliver_to"),
+            misfire_grace_time=int(d["cron"].get(
+                "misfire_grace_time", CronConfig.misfire_grace_time)),
         ),
+        calendar=_parse_calendar(d.get("calendar")),
         bluetooth=_parse_bluetooth(d.get("bluetooth")),
         music=_parse_music(d.get("music")),
         subagents=SubagentsConfig(
@@ -1111,6 +1401,10 @@ def _parse(d: dict[str, Any]) -> Config:
         voice=_parse_voice_service(d.get("voice")),
         http_api=_parse_http_api(d.get("http_api")),
         devices=_parse_devices(d.get("devices")),
+        sources=_parse_sources(d.get("sources")),
+        soulseek=_parse_soulseek(d.get("soulseek")),
+        email=_parse_email(d.get("email")),
+        screening=_parse_screening(d.get("screening")),
         systemone=_parse_systemone(d.get("systemone")),
         gate=_parse_gate(d.get("gate")),
     )
@@ -1186,6 +1480,147 @@ def _parse_memory_retrieval(d: dict[str, Any] | None) -> MemoryRetrievalConfig:
     return cfg
 
 
+def _parse_calendar(d: dict[str, Any] | None) -> CalendarConfig | None:
+    """Parse the optional ``calendar:`` block. Strict; absent = no tools."""
+    if d is None:
+        return None
+    d = dict(d)
+    for k in ("exposed_to", "default_reminders", "default_reminders_all_day"):
+        if k in d:
+            d[k] = tuple(d[k] or ())
+    return CalendarConfig(**d)
+
+
+def _validate_calendar(cfg: "Config") -> None:
+    c = cfg.calendar
+    if c is None:
+        return
+    agent_ids = {a.id for a in cfg.agents}
+    if unknown := sorted(set(c.exposed_to) - agent_ids):
+        raise ValueError(f"calendar.exposed_to names unknown agent(s) {unknown}; "
+                         f"known: {sorted(agent_ids)}")
+    if c.exposed_to and not cfg.cron.enabled:
+        raise ValueError("calendar needs cron.enabled: its reminders are cron jobs")
+    if c.exposed_to and not (c.deliver_to or cfg.cron.default_deliver_to):
+        raise ValueError("calendar needs calendar.deliver_to or cron.default_deliver_to "
+                         "— a reminder has to go somewhere")
+    tz = c.tz or cfg.tz
+    if c.exposed_to and not tz:
+        raise ValueError("calendar needs calendar.tz or the gateway tz")
+    from zoneinfo import ZoneInfo
+    from claw.calendar import parse_offset, parse_hhmm
+    if tz:
+        ZoneInfo(tz)  # raises on an unknown zone
+    for r in (*c.default_reminders, *c.default_reminders_all_day):
+        parse_offset(r)  # raises with the reason
+    parse_hhmm(c.all_day_at)
+    if c.default_duration_min <= 0:
+        raise ValueError("calendar.default_duration_min must be positive")
+
+
+def _parse_soulseek(d: dict[str, Any] | None) -> SoulseekConfig | None:
+    """Parse the optional ``soulseek:`` block. Strict; absent = no tools."""
+    if d is None:
+        return None
+    d = dict(d)
+    if "exposed_to" in d:
+        d["exposed_to"] = tuple(d["exposed_to"] or ())
+    return SoulseekConfig(**d)
+
+
+def _parse_email(d: dict[str, Any] | None) -> MailConfig | None:
+    """Parse the optional ``email:`` block. Strict at every level (an unknown
+    key is a load error); absent = no email tools."""
+    if d is None:
+        return None
+    d = dict(d)
+    boxes = []
+    for i, raw in enumerate(d.pop("mailboxes", None) or ()):
+        if not isinstance(raw, dict):
+            raise ValueError(f"email.mailboxes[{i}] must be a mapping")
+        b = dict(raw)
+        where = f"email.mailboxes[{i}] ({b.get('name', '?')})"
+        agents = {}
+        for agent, perms in (b.pop("agents", None) or {}).items():
+            perms = tuple(perms or ())
+            bad = [p for p in perms if p not in MAIL_PERMISSIONS]
+            if bad:
+                raise ValueError(f"{where}.agents.{agent}: unknown permission(s) {bad}; "
+                                 f"allowed: {list(MAIL_PERMISSIONS)}")
+            agents[str(agent)] = perms
+        inbound = b.pop("inbound", None)
+        if inbound is not None:
+            inbound = MailInboundConfig(**dict(inbound))
+        if "credentials_file" in b:
+            b["credentials_file"] = Path(b["credentials_file"]).expanduser()
+        try:
+            boxes.append(MailboxConfig(agents=agents, inbound=inbound, **b))
+        except TypeError as e:
+            raise ValueError(f"{where}: {e}") from None
+    if "state_file" in d:
+        d["state_file"] = Path(d["state_file"])
+    cfg = MailConfig(mailboxes=tuple(boxes), **d)
+    return dataclasses.replace(cfg, state_file=cfg.state_file.expanduser())
+
+
+def _validate_email(cfg: "Config") -> None:
+    if cfg.email is None:
+        return
+    from claw.mail.backend import BACKENDS
+    agent_ids = {ac.id for ac in cfg.agents}
+    names = [b.name for b in cfg.email.mailboxes]
+    dupes = sorted({n for n in names if names.count(n) > 1})
+    if dupes:
+        raise ValueError(f"email.mailboxes: duplicate name(s) {dupes}")
+    for b in cfg.email.mailboxes:
+        where = f"email mailbox {b.name!r}"
+        if not b.name or ":" in b.name or "#" in b.name:
+            raise ValueError(f"{where}: a name must be non-empty, without ':' or '#' "
+                             f"(it is part of every message handle)")
+        if b.backend not in BACKENDS:
+            raise ValueError(f"{where}: unknown backend {b.backend!r}; "
+                             f"known: {sorted(BACKENDS)}")
+        unknown = [a for a in b.agents if a not in agent_ids]
+        if unknown:
+            raise ValueError(f"{where}: agents names unknown agent(s) {unknown}; "
+                             f"known agents: {sorted(agent_ids)}")
+        if b.inbound is not None:
+            if "read" not in b.agents.get(b.inbound.agent, ()):
+                raise ValueError(f"{where}: inbound.agent {b.inbound.agent!r} must hold "
+                                 f"'read' on this mailbox to act on what arrives")
+            if not b.inbound.deliver_to:
+                raise ValueError(f"{where}: inbound.deliver_to is required")
+
+
+def _parse_screening(d: dict[str, Any] | None) -> ScreeningConfig | None:
+    """Parse the optional ``screening:`` block. Strict; absent = none."""
+    if d is None:
+        return None
+    d = dict(d)
+    if "sources" in d:
+        d["sources"] = {str(k): float(v) for k, v in (d["sources"] or {}).items()}
+    return ScreeningConfig(**d)
+
+
+def _validate_screening(cfg: "Config") -> None:
+    sc = cfg.screening
+    if sc is None:
+        return
+    from claw.screening import SCREENERS
+    if sc.classifier not in SCREENERS:
+        raise ValueError(f"screening: unknown classifier {sc.classifier!r}; "
+                         f"known: {sorted(SCREENERS)}")
+    if sc.classifier == "systemone" and cfg.systemone is None:
+        raise ValueError("screening.classifier systemone needs a systemone: block")
+    if not sc.sources:
+        raise ValueError("screening.sources is empty: name each source with its threshold")
+    bad = {k: v for k, v in sc.sources.items() if not 0.0 < v < 1.0}
+    if bad:
+        raise ValueError(f"screening.sources thresholds must be between 0 and 1: {bad}")
+    if sc.timeout_s <= 0 or sc.window_chars < 200 or sc.max_windows < 1:
+        raise ValueError("screening: timeout_s > 0, window_chars >= 200, max_windows >= 1")
+
+
 def _parse_systemone(d: dict[str, Any] | None) -> SystemOneConfig | None:
     """Parse the optional ``systemone:`` block. Strict; absent = no scorer."""
     if d is None:
@@ -1199,13 +1634,19 @@ def _parse_gate(d: dict[str, Any] | None) -> GateConfig:
     default. Handler structure is checked here too (see _parse_gate_handler)."""
     if not d:
         return GateConfig()
+    if "min_confidence" in d or any("min_confidence" in (h or {}) for h in d.get("handlers") or ()):
+        raise ValueError(
+            "gate: min_confidence is retired — the bar is now min_probability (the "
+            "pick's own probability) plus veto_probability (the message read alone), "
+            "one rule for every handler; see docs/decisions.md")
     scalars = {k: v for k, v in d.items() if k != "handlers"}
     if "exposed_to" in scalars:
         scalars["exposed_to"] = tuple(scalars["exposed_to"] or ())
     if "enabled" in scalars:
         scalars["enabled"] = bool(scalars["enabled"])
-    if "min_confidence" in scalars:
-        scalars["min_confidence"] = float(scalars["min_confidence"])
+    for k in ("min_probability", "veto_probability"):
+        if k in scalars:
+            scalars[k] = float(scalars[k])
     if "context_turns" in scalars:
         scalars["context_turns"] = int(scalars["context_turns"])
     if "timeout_s" in scalars:
@@ -1269,10 +1710,6 @@ def _parse_gate_handler(d: dict[str, Any]) -> GateHandlerConfig:
         }
     else:
         h["reply"] = _parse_reply(reply_part, where, structured=False)
-    if "min_confidence" in h and h["min_confidence"] is not None:
-        h["min_confidence"] = float(h["min_confidence"])
-        if not 0.0 <= h["min_confidence"] <= 1.0:
-            raise ValueError(f"{where}: min_confidence must be within [0, 1]")
     h["args"] = dict(h.get("args") or {})
     return GateHandlerConfig(**h)
 
@@ -1314,10 +1751,14 @@ def _parse_music(d: dict[str, Any] | None) -> MusicConfig:
     if not d:
         return MusicConfig()
     scalars = {k: v for k, v in d.items()
-               if k not in ("outputs", "dj", "loudness", "candidates")}
-    for key in ("library_root", "mpv_binary", "mpv_socket", "switchaudio_binary", "db_path"):
-        if key in scalars:
+               if k not in ("outputs", "dj", "loudness", "candidates", "hls")}
+    for key in ("library_root", "mpv_binary", "mpv_socket", "switchaudio_binary", "db_path",
+                "staging_dir"):
+        if scalars.get(key) is not None:
             scalars[key] = Path(scalars[key])
+    if "add_command" in scalars:
+        cmd = scalars["add_command"]
+        scalars["add_command"] = tuple(cmd.split() if isinstance(cmd, str) else cmd or ())
     if "exposed_to" in scalars:
         scalars["exposed_to"] = tuple(scalars["exposed_to"])
     if "connect_timeout_s" in scalars:
@@ -1329,8 +1770,28 @@ def _parse_music(d: dict[str, Any] | None) -> MusicConfig:
         dj=_parse_dj(d.get("dj")),
         loudness=_parse_loudness(d.get("loudness")),
         candidates=_parse_candidates(d.get("candidates")),
+        hls=_parse_hls(d.get("hls")),
         **scalars,
     )
+
+
+def _parse_hls(d: dict[str, Any] | None) -> HlsConfig:
+    """Parse the optional ``music.hls:`` block. Strict, like its parent."""
+    if not d:
+        return HlsConfig()
+    scalars = dict(d)
+    for key in ("dir", "ffmpeg_binary"):
+        if scalars.get(key) is not None:
+            scalars[key] = Path(scalars[key])
+    for key in ("segment_s", "keep_days", "close_margin_s", "idle_close_s", "beacon_stale_s"):
+        if key in scalars:
+            scalars[key] = float(scalars[key])
+    for key in ("base_url", "title", "bitrate"):
+        if key in scalars:
+            scalars[key] = str(scalars[key])
+    if "enabled" in scalars:
+        scalars["enabled"] = bool(scalars["enabled"])
+    return HlsConfig(**scalars)
 
 
 def _parse_candidates(d: dict[str, Any] | None) -> CandidatesConfig:
@@ -1378,11 +1839,14 @@ def _parse_dj(d: dict[str, Any] | None) -> DjConfig:
     if not d:
         return DjConfig()
     scalars = dict(d)
-    for key in ("piper_binary", "voice_model", "render_dir"):
-        if key in scalars:
-            scalars[key] = Path(scalars[key])
-    for key in ("length_scale", "sentence_silence", "drive",
-                "max_true_peak_dbfs", "keep_hours"):
+    if "render_dir" in scalars:
+        scalars["render_dir"] = Path(scalars["render_dir"])
+    if "voices" in scalars:
+        raw = scalars["voices"] or {}
+        if not isinstance(raw, dict):
+            raise ValueError("music.dj.voices must be a mapping of name -> description")
+        scalars["voices"] = {str(k): str(v or "") for k, v in raw.items()}
+    for key in ("drive", "max_true_peak_dbfs", "keep_hours", "render_timeout_s"):
         if key in scalars:
             scalars[key] = float(scalars[key])
     if scalars.get("target_lufs") is not None:
@@ -1406,8 +1870,10 @@ def _validate_gate(cfg: "Config") -> None:
             f"gate.exposed_to references unknown agent(s): {unknown}; "
             f"known agents: {sorted(agent_ids)}"
         )
-    if not 0.0 <= cfg.gate.min_confidence <= 1.0:
-        raise ValueError(f"gate.min_confidence must be within [0, 1], got {cfg.gate.min_confidence}")
+    for k in ("min_probability", "veto_probability"):
+        v = getattr(cfg.gate, k)
+        if not 0.0 <= v <= 1.0:
+            raise ValueError(f"gate.{k} must be within [0, 1], got {v}")
     if cfg.gate.context_turns < 0:
         raise ValueError(f"gate.context_turns must be >= 0, got {cfg.gate.context_turns}")
     if cfg.gate.timeout_s <= 0:
@@ -1468,15 +1934,70 @@ def _validate_music(cfg: "Config") -> None:
             f"music.outputs: more than one output marked default: {sorted(defaults)}"
         )
     for o in cfg.music.outputs:
+        _validate_output_kind(cfg.music, o)
         v = o.device_volume
         if v is not None and (isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 100):
             raise ValueError(
                 f"music.outputs[{o.id}].device_volume must be a whole number 0-100 "
                 f"or absent (got {v!r})"
             )
+    if len(hls := [o.id for o in cfg.music.outputs if o.kind == "hls"]) > 1:
+        raise ValueError(f"music.outputs: more than one hls output: {sorted(hls)}")
     _validate_loudness(cfg.music.loudness)
     _validate_candidates(cfg.music.candidates)
     _validate_dj(cfg.music.dj)
+    _validate_hls(cfg.music)
+    _validate_hls_served(cfg)
+
+
+def _validate_output_kind(m: MusicConfig, o: MusicOutput) -> None:
+    if o.kind == "speaker":
+        if not o.mpv_device:
+            raise ValueError(f"music.outputs[{o.id}]: a speaker needs an mpv_device")
+        return
+    if o.kind != "hls":
+        raise ValueError(
+            f"music.outputs[{o.id}].kind must be 'speaker' or 'hls' (got {o.kind!r})"
+        )
+    for key in ("mpv_device", "coreaudio_name", "bluetooth_address", "device_volume"):
+        if getattr(o, key) not in (None, ""):
+            raise ValueError(
+                f"music.outputs[{o.id}]: an hls output has no {key} — it is played "
+                "on a remote device whose own controls (and volume) run it"
+            )
+    if o.default:
+        raise ValueError(
+            f"music.outputs[{o.id}]: an hls output cannot be the default — a play that "
+            "names no output must not send music somewhere nobody may be listening"
+        )
+    if not m.hls.enabled:
+        raise ValueError(f"music.outputs[{o.id}] is an hls output but music.hls.enabled is false")
+
+
+def _validate_hls(m: MusicConfig) -> None:
+    h = m.hls
+    if not h.enabled:
+        return
+    if "://" not in h.base_url:
+        raise ValueError(
+            "music.hls.base_url must be the URL a player uses to reach the ingress, "
+            f"e.g. http://host:port (got {h.base_url!r})"
+        )
+    if not h.title.strip():
+        raise ValueError("music.hls.title must not be empty")
+    for key in ("segment_s", "keep_days", "close_margin_s", "idle_close_s", "beacon_stale_s"):
+        if (v := getattr(h, key)) <= 0:
+            raise ValueError(f"music.hls.{key} must be > 0 (got {v})")
+    if m.hls_output is None:
+        raise ValueError("music.hls.enabled is true but no output has kind: hls")
+
+
+def _validate_hls_served(cfg: "Config") -> None:
+    """An hls output is served by the ingress; without one nobody can play it."""
+    if not (cfg.music.enabled and cfg.music.hls.enabled):
+        return
+    if cfg.http_api is None or not cfg.http_api.enabled:
+        raise ValueError("music.hls is enabled but http_api is not — the ingress serves the sets")
 
 
 def _validate_candidates(c: CandidatesConfig) -> None:
@@ -1516,22 +2037,29 @@ def _validate_loudness(ld: LoudnessConfig) -> None:
 def _validate_dj(dj: DjConfig) -> None:
     """Reject DJ settings that cannot do what they say.
 
-    Deliberately does NOT check that the piper binary or the voice model exist.
-    They live in the voice venv, which is a separate role's business and may be
-    mid-install; a missing one surfaces at render time as a refusal naming the
-    path, which is clearer than refusing to boot the gateway. What is checked
-    here is the set of values that would otherwise produce audio nobody
-    intended and no error at all.
+    Deliberately does NOT check that the TTS server is up: it is a separate
+    service and may be restarting; an unreachable one surfaces at render time
+    as a dropped link with the reason logged, which is clearer than refusing
+    to boot the gateway. What is checked here is the set of values that would
+    otherwise produce audio nobody intended and no error at all.
     """
     if not dj.enabled:
         return
+    if not dj.tts_uri or "://" not in dj.tts_uri:
+        raise ValueError("music.dj.tts_uri is required when the DJ is enabled "
+                         f"(a Wyoming TTS server, e.g. tcp://127.0.0.1:10201; got {dj.tts_uri!r})")
+    if not dj.voices:
+        raise ValueError("music.dj.voices must name at least one voice the TTS server has")
+    if dj.voice not in dj.voices:
+        raise ValueError(f"music.dj.voice must be one of music.dj.voices "
+                         f"({', '.join(dj.voices)}; got {dj.voice!r})")
+    if dj.render_timeout_s <= 0:
+        raise ValueError(f"music.dj.render_timeout_s must be > 0 (got {dj.render_timeout_s})")
     if dj.drive < 1.0:
         # Below unity asoftclip attenuates. The whole point of the saturator is
         # that a flat render sits ~8 dB under the music at an identical peak;
         # a drive under 1.0 makes that worse while looking like a tuning.
         raise ValueError(f"music.dj.drive must be >= 1.0 (got {dj.drive})")
-    if dj.length_scale <= 0:
-        raise ValueError(f"music.dj.length_scale must be > 0 (got {dj.length_scale})")
     if dj.channels not in (1, 2):
         raise ValueError(f"music.dj.channels must be 1 or 2 (got {dj.channels})")
     if dj.sample_rate <= 0:

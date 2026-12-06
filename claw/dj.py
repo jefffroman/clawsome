@@ -6,18 +6,19 @@ playlist entry of its own rather than mixed over the music, which is what makes
 the whole-song rule structural: an entry cannot overlap another entry, so there
 is nothing to enforce and no ducking to get wrong.
 
-Three things happen here and nothing else. Piper turns text into a WAV, ffmpeg
-sets its level and matches the library's format, and the result is measured to
-confirm it landed. No mpv, no playlist, and no
-tool-shaped strings: what a refusal reads like is the caller's business, the
-same way :class:`claw.music.Player` leaves that to :mod:`claw.tools.music`.
+Three things happen here and nothing else. A Wyoming TTS server turns text
+into a WAV (:mod:`claw.tts`), ffmpeg sets its level and matches the library's
+format, and the result is measured to confirm it landed. No mpv, no playlist,
+and no tool-shaped strings: what a refusal reads like is the caller's
+business, the same way :class:`claw.music.Player` leaves that to
+:mod:`claw.tools.music`.
 
-**The Piper CLI, not wyoming-piper.** ``length_scale`` is a daemon *CLI flag*,
-so a streaming voice path has one global speaking rate shared by every device,
-and giving one device its own rate means running a second piper daemon on its
-own port. That constraint belongs to the streaming path alone: a file render
-never touches the daemon, so the DJ gets its own voice, its own rate and its
-own loudness, with no contention against the live TTS and nothing new to run.
+**One link at a time.** Each link is its own request, so a clip is born paired
+with its words — there is no batch whose output order has to be recovered —
+and the caller can play the first link while the rest render. The voice is a
+*name* on the server, whose profile carries everything about how it sounds;
+the DJ can share the server that speaks an agent's replies and still sound
+like someone else.
 
 **Loudness: two axes, and only one of them is ours to assert.** A ``tanh``
 soft-clip is available (``drive``, the same curve as the voice-gateway's
@@ -30,16 +31,16 @@ level was chosen by ear with saturation off — links spliced between a dynamic
 record, a mid one and a brickwalled one, and the voice was never buried — so a
 saturated link is measured against the same text rendered flat, and the
 difference is cut back off (:meth:`Announcer._level_match_db`). Measured on
-the real chain — the same Piper render finished at each drive, 1.2 to 2.0 — a
+the real chain — the same render finished at each drive, 1.2 to 2.0 — a
 matched link lands within 0.2 LU of flat, with 2.5-5.4 dB *more* peak headroom.
-It has to be the same render: Piper samples noise, so two renders of one line
-differ by up to ~0.7 LU on their own, and comparing across them measures Piper,
-not the match. Because the level is pinned, a ladder of drives compares only
+It has to be the same render: TTS engines sample, so two renders of one line
+differ by up to ~0.7 LU on their own, and comparing across them measures the
+engine, not the match. Because the level is pinned, a ladder of drives compares only
 what saturation does to the voice, which is the only question it should answer.
 
-A flat Piper render measures ~-19 to -22 LUFS — quieter than a typical record,
-since LUFS is how loud something sounds — and speech (~1.2 LU of loudness
-range) is already flatter than any music it sits beside. An earlier version of
+A flat TTS render typically measures ~-19 to -24 LUFS — quieter than a typical
+record, since LUFS is how loud something sounds — and speech (~1.2 LU of
+loudness range) is already flatter than any music it sits beside. An earlier version of
 this note argued that a LUFS gap "is not level" in this collection. That was
 wrong — see the collection's loudness note — and the level stands on the
 listening, not on that argument.
@@ -63,11 +64,11 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Sequence
 from uuid import uuid4
 
 from claw import music_ingest
 from claw.config import DjConfig
+from claw.tts import TtsError, synthesize_to_wav
 
 # Borrowed rather than declared again: two paths to the same subprocess helper
 # is two things to keep in step, and the one that is wrong is always the one
@@ -77,18 +78,9 @@ from claw.music import _exec
 
 log = logging.getLogger(__name__)
 
-# Piper renders **one clip per input line**, so a newline inside a link would
-# silently become two clips — and every clip after it would then carry the
-# words meant for the seam before it. That is the one input in this module that
-# can produce a plausible-sounding set saying entirely the wrong things, so it
-# is flattened rather than rejected.
+# One line per link: a TTS model may treat a newline as a break between
+# separately rendered segments, each picking its own pace.
 _WHITESPACE = re.compile(r"\s+")
-
-# Piper names files in `-d` mode with a monotonic counter, which is what makes
-# input order recoverable. Sorted **numerically**, not lexicographically: the
-# counter gains a digit eventually, and a lexicographic sort silently reorders
-# the set on the day it does.
-_STAMP = re.compile(r"^\d+$")
 
 
 class RenderFailed(RuntimeError):
@@ -111,17 +103,6 @@ class Clip:
 def _one_line(text: str) -> str:
     """Collapse a link to a single line. See ``_WHITESPACE`` for why."""
     return _WHITESPACE.sub(" ", text).strip()
-
-
-def _stamp_key(path: Path) -> tuple[int, int | str]:
-    """Sort key preserving Piper's emission order.
-
-    Anything that is not a bare counter sorts after everything that is, by name,
-    rather than raising — the count check in :meth:`Announcer.render` is the
-    real guard, and it gives a far better message than a ``ValueError`` from a
-    sort key.
-    """
-    return (0, int(path.stem)) if _STAMP.match(path.stem) else (1, path.stem)
 
 
 class Announcer:
@@ -152,66 +133,7 @@ class Announcer:
 
     # --- rendering ------------------------------------------------------
 
-    async def render(self, lines: Sequence[str]) -> list[Clip]:
-        """Render every link in a run sheet. All of them, or none.
-
-        One Piper process for the whole sheet: measured at 0.845 s for four
-        links against 2.54 s for four separate invocations, because ~0.42 s of
-        each invocation is ONNX model load. Everything after that is per-clip
-        and costs ~0.09 s.
-
-        Raises :class:`RenderFailed` rather than returning a partial set. A set
-        is refused whole for the same reason a missed query refuses it: the
-        words assert what plays next, so half a set is a DJ announcing records
-        that never arrive.
-        """
-        texts = [_one_line(t) for t in lines]
-        if not texts:
-            return []
-        if blank := [i for i, t in enumerate(texts) if not t]:
-            raise RenderFailed(
-                f"link {blank[0] + 1} is empty — a link that says nothing should "
-                "be left out of the run sheet, not rendered as silence"
-            )
-        if len(texts) > self.cfg.max_links:
-            raise RenderFailed(
-                f"{len(texts)} links is more than the {self.cfg.max_links} allowed. "
-                "A set that talks this often is a worse set; say less, less often."
-            )
-        for what, binary in (("piper", self.cfg.piper_binary),
-                             ("the voice model", self.cfg.voice_model)):
-            if not binary.is_file():
-                raise RenderFailed(
-                    f"cannot render: {what} is missing at {binary}. It belongs to "
-                    "the voice stack; nothing was queued."
-                )
-
-        session = self._session_dir()
-        raw = session / "raw"
-        try:
-            await self._synthesize(texts, session, raw)
-            wavs = sorted(raw.glob("*.wav"), key=_stamp_key)
-            if len(wavs) != len(texts):
-                # Never pair up whatever arrived. A short render would shift
-                # every link onto the wrong seam, which sounds deliberate.
-                raise RenderFailed(
-                    f"piper produced {len(wavs)} clip(s) for {len(texts)} link(s); "
-                    "refusing to guess which words belong to which seam"
-                )
-            clips = await asyncio.gather(*(
-                self._finish(src, session / f"{i:02d}.wav", text)
-                for i, (src, text) in enumerate(zip(wavs, texts), 1)
-            ))
-        except RenderFailed:
-            shutil.rmtree(session, ignore_errors=True)
-            raise
-        except Exception as exc:
-            shutil.rmtree(session, ignore_errors=True)
-            raise RenderFailed(f"could not render the links: {exc}") from exc
-        shutil.rmtree(raw, ignore_errors=True)
-        return list(clips)
-
-    def _session_dir(self) -> Path:
+    def new_session(self) -> Path:
         """A directory per set. The suffix is not decoration — two sets can
         start inside the same second, and a collision would have one overwrite
         the other's clips while both were queued."""
@@ -220,31 +142,37 @@ class Announcer:
         path.mkdir(parents=True, exist_ok=True)
         return path
 
-    async def _synthesize(self, texts: Sequence[str], session: Path, raw: Path) -> None:
-        """One Piper invocation for the whole run sheet.
+    async def render_one(self, text: str, voice: str, session: Path, n: int, *,
+                         timeout: float | None = None) -> Clip:
+        """Render one link in *voice* into *session* as ``NN.wav``.
 
-        Fed from a file rather than stdin so the sheet stays on disk beside the
-        clips: when a set sounds wrong, the first question is always what it was
-        actually asked to say.
+        Raises :class:`RenderFailed` and leaves nothing behind. What a failed
+        link costs is the caller's call: a missing sentence is never a wrong
+        one, so a set can play on without it.
+
+        *timeout* is the caller's — how long this link may take before it is
+        no longer worth waiting for; None is the configured
+        ``render_timeout_s``.
         """
-        sheet = session / "lines.txt"
-        sheet.write_text("\n".join(texts) + "\n", encoding="utf-8")
-        rc, out, err = await _exec(
-            self.cfg.piper_binary,
-            [
-                "-m", self.cfg.voice_model,
-                "-i", sheet,
-                "-d", raw,
-                "--output-dir-naming", "timestamp",
-                "--length-scale", self.cfg.length_scale,
-                "--sentence-silence", self.cfg.sentence_silence,
-            ],
-            # Renders run ~21x realtime and the model load is ~0.4 s, so this is
-            # a backstop against a wedged process, not a budget.
-            timeout=30.0 + 10.0 * len(texts),
-        )
-        if rc != 0:
-            raise RenderFailed(f"piper failed ({rc}): {err or out or 'no output'}")
+        text = _one_line(text)
+        if not text:
+            raise RenderFailed("a link that says nothing should be left out of the run sheet")
+        raw = session / f"{n:02d}.raw.wav"
+        dst = session / f"{n:02d}.wav"
+        try:
+            await synthesize_to_wav(self.cfg.tts_uri, text, voice, raw,
+                                    timeout=timeout or self.cfg.render_timeout_s)
+            return await self._finish(raw, dst, text)
+        except RenderFailed:
+            dst.unlink(missing_ok=True)
+            raise
+        except TtsError as exc:
+            raise RenderFailed(str(exc)) from exc
+        except Exception as exc:
+            dst.unlink(missing_ok=True)
+            raise RenderFailed(f"could not render the link: {exc}") from exc
+        finally:
+            raw.unlink(missing_ok=True)
 
     async def _finish(self, src: Path, dst: Path, text: str) -> Clip:
         """Saturate, set the level, pad, match the library's format, then measure."""
@@ -337,7 +265,7 @@ class Announcer:
         which changes the voice rather than its level.
 
         Measured on a probe in the FINAL format, not the source's: this is an
-        absolute reading, and upmixing Piper's mono to the library's stereo
+        absolute reading, and upmixing the render's mono to the library's stereo
         can move it — unlike the level-match, which compares two readings in
         the same format and so is immune. Everything after the probe is linear
         (gain, silence), so the clip lands where the probe says. Unmeasurable

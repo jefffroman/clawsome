@@ -6,6 +6,7 @@ import logging
 from pathlib import Path
 
 from claw.config import Config
+from claw.screening import Screening
 from claw.skills.loader import load_skills, render_skill_catalog
 from claw.tools.base import Tool
 from claw.tools.builtin import build_builtin_tools
@@ -17,6 +18,7 @@ log = logging.getLogger("claw.skills.registry")
 def build_agent_registry(
     cfg: Config,
     workspace_dir: Path,
+    screening: Screening | None = None,
 ) -> tuple[dict[str, Tool], str]:
     """Return ``(tools_dict, skill_catalog_block)`` for one agent.
 
@@ -30,7 +32,7 @@ def build_agent_registry(
     """
     tools: dict[str, Tool] = build_builtin_tools(workspace_dir)
     if cfg.searxng.base_url:
-        ws = build_web_search_tool(cfg.searxng.base_url, workspace_dir)
+        ws = build_web_search_tool(cfg.searxng.base_url, workspace_dir, screening)
         tools[ws.name] = ws
 
     skills = load_skills(workspace_dir)

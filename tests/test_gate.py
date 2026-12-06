@@ -31,12 +31,17 @@ from claw.voice_http import HttpReplyChannel
 
 
 class FakeScorer:
-    """Stands in for SystemOneClient: records calls, answers as configured."""
+    """Stands in for SystemOneClient: records calls, answers as configured.
 
-    def __init__(self, choice=NONE, confidence=0.99, error=None):
+    The first read (in context) gives ``choice`` probability ``p``; any later
+    read (the message alone) gives it ``alone``, defaulting to ``p``. The rest
+    of the mass goes to the other option, so ``choice`` stays the pick.
+    """
+
+    def __init__(self, choice=NONE, p=0.99, alone=None, error=None):
         self.calls: list[tuple[object, dict]] = []
         self.timeouts: list[float] = []
-        self.choice, self.confidence, self.error = choice, confidence, error
+        self.choice, self.p, self.alone, self.error = choice, p, alone, error
 
     async def ask(self, state, questions, model="local", *, timeout_s):
         self.calls.append((state, questions))
@@ -44,8 +49,11 @@ class FakeScorer:
         if self.error is not None:
             raise self.error
         (qid,) = questions
-        return {qid: {"type": "choice", "choice": self.choice,
-                      "probabilities": {}, "confidence": self.confidence}}
+        p = self.p if len(self.calls) == 1 or self.alone is None else self.alone
+        other = NONE if self.choice != NONE else "other"
+        probs = {self.choice: p, other: round(1 - p, 6)}
+        return {qid: {"type": "choice", "choice": max(probs, key=probs.get),
+                      "probabilities": probs, "confidence": 0.0}}
 
 
 class FakeHandler:
@@ -125,7 +133,7 @@ async def test_chosen_handler_answers_instead_of_the_llm(
     make_agent, fake_ollama, fake_memory, fake_channel, transcripts, caplog,
 ):
     handler = FakeHandler()
-    agent = make_agent(scorer=FakeScorer(choice="music-pause", confidence=0.95),
+    agent = make_agent(scorer=FakeScorer(choice="music-pause", p=0.95),
                        handlers=[handler])
     with caplog.at_level(logging.INFO, logger="claw.agent"):
         await agent._process_batch(SID, [_msg()], turn_id="t1")
@@ -184,7 +192,7 @@ async def test_scorer_sees_recent_conversation(make_agent, transcripts):
     assert state == [
         {"role": "user", "content": "q2"},
         {"role": "assistant", "content": "a2"},
-        {"role": "user", "content": "user-1: skip this one"},
+        {"role": "user", "content": "skip this one"},
     ]
     (q,) = questions.values()
     assert q["type"] == "choice"
@@ -196,7 +204,7 @@ async def test_scorer_sees_recent_conversation(make_agent, transcripts):
 
 @pytest.mark.parametrize("scorer, reason", [
     (FakeScorer(choice=NONE), "none"),
-    (FakeScorer(choice="music-pause", confidence=0.5), "low-confidence"),
+    (FakeScorer(choice="music-pause", p=0.5), "below-bar"),
     (FakeScorer(choice="not-a-handler"), "none"),
     (FakeScorer(error=httpx.ReadTimeout("slow")), "scorer-error"),
     (FakeScorer(error=httpx.ConnectError("down")), "scorer-error"),
@@ -253,7 +261,7 @@ async def test_non_human_and_batched_turns_never_consult_the_gate(
 async def test_cron_turns_never_consult_the_gate(make_agent, fake_ollama):
     scorer = FakeScorer(choice="music-pause")
     agent = make_agent(scorer=scorer, handlers=[FakeHandler()])
-    await agent._process_batch("cron_job-1", [_msg("reminder", channel="cron")], turn_id="t1")
+    await agent._process_batch("cron_job-1", [_msg("reminder", channel="cron", stateless=True)], turn_id="t1")
     assert scorer.calls == []
     assert len(fake_ollama.turns) == 1
 
@@ -261,7 +269,7 @@ async def test_cron_turns_never_consult_the_gate(make_agent, fake_ollama):
 def test_eligible():
     assert eligible([_msg()])
     assert eligible([_msg(channel="voice")])
-    assert not eligible([_msg(channel="cron")])
+    assert not eligible([_msg(channel="cron", stateless=True)])
     assert not eligible([_msg(), _msg()])
 
 
@@ -310,19 +318,27 @@ def test_gate_rejects_reserved_and_duplicate_ids():
 
 def test_parse_gate():
     assert _parse_gate(None) == GateConfig()
-    g = _parse_gate({"enabled": True, "exposed_to": ["agent-1"],
-                     "min_confidence": "0.9", "context_turns": "4"})
-    assert g == GateConfig(enabled=True, exposed_to=("agent-1",),
-                           min_confidence=0.9, context_turns=4)
+    g = _parse_gate({"enabled": True, "exposed_to": ["agent-1"], "min_probability": "0.9",
+                     "veto_probability": "0.1", "context_turns": "4"})
+    assert g == GateConfig(enabled=True, exposed_to=("agent-1",), min_probability=0.9,
+                           veto_probability=0.1, context_turns=4)
     with pytest.raises(TypeError):
-        _parse_gate({"enabled": True, "min_confidance": 0.9})
+        _parse_gate({"enabled": True, "min_probabilty": 0.9})
+    # The retired entropy bar names its replacement rather than failing bare,
+    # at gate level and per handler alike.
+    with pytest.raises(ValueError, match="min_probability"):
+        _parse_gate({"enabled": True, "min_confidence": 0.8})
+    with pytest.raises(ValueError, match="retired"):
+        _parse_gate({"enabled": True, "handlers": [
+            {"id": "h", "description": "d", "tool": "t", "reply": "x", "min_confidence": 0.9}]})
     with pytest.raises(TypeError):   # moved to the systemone block
         _parse_gate({"enabled": True, "base_url": "http://scorer.invalid"})
 
 
 @pytest.mark.parametrize("over, fragment", [
     ({"exposed_to": ("nobody",)}, "unknown agent"),
-    ({"min_confidence": 1.5}, "min_confidence"),
+    ({"min_probability": 1.5}, "min_probability"),
+    ({"veto_probability": -0.1}, "veto_probability"),
     ({"context_turns": -1}, "context_turns"),
 ])
 def test_validate_gate(tmp_path, make_cfg, over, fragment):
@@ -517,7 +533,6 @@ def test_parse_reply_forms():
         ({**base, "relay": True, "reply": "x"}, "exactly one"),
         ({**base, "reply": "x", "fallback": "y"}, "fallback only"),
         ({**base, "reply_fn": "nope"}, "unknown reply_fn"),
-        ({**base, "reply": "x", "min_confidence": 2}, "min_confidence"),
     ):
         with pytest.raises(ValueError, match=fragment):
             parse(bad)
@@ -620,7 +635,7 @@ def _status_handler(tool):
     ({**NEXT, "state": "playing"}, "Now playing: Marcus Garvey by Burning Spear."),
     ({**NEXT, "state": "paused"}, "Paused: Marcus Garvey by Burning Spear."),
     ({"state": "playing", "title": "stream.mp3", "artist": None}, "Now playing: stream.mp3."),
-    ({"state": "idle"}, "Nothing is playing."),
+    ({"state": "idle"}, "Nothing is playing locally."),
     ({"state": "link"}, "Between songs right now — that's the DJ talking."),
 ])
 async def test_playing_brief(now, reply):
@@ -670,15 +685,101 @@ def test_binding_leaves_a_tool_without_a_schema_alone():
     assert [h.id for h in bound] == ["audio-pause"]
 
 
-async def test_per_handler_threshold():
-    cfg = GateConfig(enabled=True, min_confidence=0.8)
-    strict = ToolHandler(_hcfg(hid="audio-stop", min_confidence=0.95), {"music_control": FakeTool()})
-    gate = DecisionGate(cfg, FakeScorer(choice="audio-stop", confidence=0.9), handlers=(strict,))
-    d = await gate.decide("agent-1", SID, [_msg()], "stop", lambda: [])
-    assert d.reason == "low-confidence"
-    gate.client.confidence = 0.97
-    d = await gate.decide("agent-1", SID, [_msg()], "stop", lambda: [])
+def _history(*pairs):
+    """Transcript rows as the agent writes them: enveloped, speaker-prefixed."""
+    rows = []
+    for user, assistant in pairs:
+        rows.append({"role": "user", "content": f"[matrix user-1 +2m Sun 2026-05-03 07:30] user-1: {user}"})
+        rows.append({"role": "assistant", "content": assistant})
+    return rows
+
+
+def _stop_gate(scorer, **over):
+    stop = ToolHandler(_hcfg(hid="audio-stop"), {"music_control": FakeTool()})
+    return DecisionGate(GateConfig(enabled=True, **over), scorer, handlers=(stop,))
+
+
+async def test_the_bar_is_the_picks_own_probability():
+    gate = _stop_gate(FakeScorer(choice="audio-stop", p=0.84))
+    d = await gate.decide("agent-1", SID, [_msg("stop")], "user-1: stop", lambda: [])
+    assert (d.reason, d.choice, d.probability) == ("below-bar", "audio-stop", 0.84)
+    gate.client.p = 0.86
+    d = await gate.decide("agent-1", SID, [_msg("stop")], "user-1: stop", lambda: [])
     assert d.reason == "chosen"
+
+
+async def test_the_message_alone_vetoes_what_the_conversation_suggested():
+    """A remark right after a stop reads as another stop in context; read
+    alone it is plainly not one, and that read rules the pick out."""
+    history = _history(("stop the music please", "Done, music's off."))
+    scorer = FakeScorer(choice="audio-stop", p=0.9, alone=0.002)
+    gate = _stop_gate(scorer)
+    msg = _msg("thank you, a little too early")
+    d = await gate.decide("agent-1", SID, [msg], "user-1: " + msg.text, lambda: history)
+    assert (d.reason, d.probability, d.alone) == ("vetoed", 0.9, 0.002)
+    (ctx_state, _), (alone_state, _) = scorer.calls
+    assert len(ctx_state) == 3
+    assert alone_state == [{"role": "user", "content": "thank you, a little too early"}]
+
+
+async def test_a_terse_follow_up_survives_the_veto():
+    """'next' alone is a weak signal, not a contrary one — the veto is not a
+    second vote, so it passes."""
+    history = _history(("play something", "Playing an album."))
+    gate = _stop_gate(FakeScorer(choice="audio-stop", p=0.97, alone=0.12))
+    d = await gate.decide("agent-1", SID, [_msg("next")], "user-1: next", lambda: history)
+    assert (d.reason, d.alone) == ("chosen", 0.12)
+
+
+async def test_the_veto_read_is_spared_when_it_cannot_matter():
+    history = _history(("play something", "Playing an album."))
+    below = FakeScorer(choice="audio-stop", p=0.5)
+    await _stop_gate(below).decide("agent-1", SID, [_msg()], "x", lambda: history)
+    assert len(below.calls) == 1, "a pick under the bar goes to the LLM after one read"
+    fresh = FakeScorer(choice="audio-stop", p=0.97)
+    d = await _stop_gate(fresh).decide("agent-1", SID, [_msg()], "x", lambda: [])
+    assert len(fresh.calls) == 1 and d.alone is None, "no context: the first read was already alone"
+    off = FakeScorer(choice="audio-stop", p=0.97, alone=0.0)
+    d = await _stop_gate(off, veto_probability=0.0).decide(
+        "agent-1", SID, [_msg()], "x", lambda: history)
+    assert len(off.calls) == 1 and d.reason == "chosen", "veto_probability 0 disables it"
+
+
+async def test_a_failed_veto_read_fails_open():
+    class SecondFails(FakeScorer):
+        async def ask(self, state, questions, model="local", *, timeout_s):
+            if self.calls:
+                raise httpx.ReadTimeout("slow")
+            return await super().ask(state, questions, model, timeout_s=timeout_s)
+    history = _history(("play something", "Playing an album."))
+    gate = _stop_gate(SecondFails(choice="audio-stop", p=0.97))
+    d = await gate.decide("agent-1", SID, [_msg()], "x", lambda: history)
+    assert d.reason == "scorer-error" and d.handler is None
+
+
+async def test_the_scorer_never_reads_speaker_names():
+    history = _history(("play something", "Playing an album."))
+    scorer = FakeScorer(choice=NONE)
+    await _stop_gate(scorer).decide("agent-1", SID, [_msg("stop it")], "user-1: stop it",
+                                    lambda: history)
+    ((state, _),) = scorer.calls
+    assert state == [
+        {"role": "user", "content": "play something"},
+        {"role": "assistant", "content": "Playing an album."},
+        {"role": "user", "content": "stop it"},
+    ]
+
+
+def test_build_state_strips_only_the_rows_own_speaker():
+    rows = [
+        {"role": "user", "content": "[voice Box Main Area +28h Thu 2026-09-24 19:01] Box Main Area: play it"},
+        {"role": "user", "content": "[matrix user-1 Sun 2026-05-03 07:30] Note: this keeps its colon"},
+        {"role": "user", "content": "no envelope: left alone"},
+    ]
+    assert [m["content"] for m in build_state(rows, "x", 6, speakers=False)[:-1]] == [
+        "play it", "Note: this keeps its colon", "no envelope: left alone"]
+    assert build_state(rows, "x", 6)[0]["content"] == "Box Main Area: play it", \
+        "the default (smart retrieval's) is unchanged"
 
 
 # end to end through the Agent
@@ -727,4 +828,5 @@ async def test_the_gate_asks_with_its_own_deadline(make_agent):
     scorer = FakeScorer(choice=NONE)
     agent = make_agent(scorer=scorer, handlers=[FakeHandler()], timeout_s=0.25)
     await agent._process_batch(SID, [_msg("pause the music")], turn_id="t1")
-    assert scorer.timeouts == [0.25]
+    (t,) = scorer.timeouts
+    assert t == pytest.approx(0.25, abs=0.05)

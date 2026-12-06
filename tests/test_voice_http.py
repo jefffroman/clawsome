@@ -16,7 +16,7 @@ import pytest
 
 from claw.channel.base import InboundMessage
 from claw.config import DeviceConfig, EndpointConfig
-from claw.voice_http import HttpReplyChannel, VoiceHttpServer
+from claw.voice_http import HttpReplyChannel, VoiceTurn
 
 pytestmark = pytest.mark.asyncio
 
@@ -50,9 +50,7 @@ class _FakeRequest:
 def _server(handler, *, reply_timeout_s: float = 5.0, agent: str = "agent-1"):
     reply_channel = HttpReplyChannel()
     handlers = {agent: handler} if handler is not None else {}
-    server = VoiceHttpServer(
-        bind_host="127.0.0.1",
-        bind_port=0,
+    server = VoiceTurn(
         devices={"box-1": _device(agent)},
         handlers=handlers,
         reply_channel=reply_channel,

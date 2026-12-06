@@ -207,6 +207,8 @@ music:
 | `loudness` | map | see below | How playback level is set. Every value in it is a property of *your* collection. |
 | `candidates` | map | see below | What `music_candidates` leaves out, and how big a pool it offers. |
 | `outputs` | list | `[]` | Named speakers. At most one `default: true`; duplicate ids **fail the config load**. |
+| `staging_dir` | path | unset | Where finished downloads wait to be added, one directory each (an `st:` handle). Unset = no `music_add` tool. |
+| `add_command` | list[str] | `[]` | How `music_add` copies into the library. Empty = a direct copy, for a library the gateway's user owns. See *Adding to a library another user owns* below. |
 
 `loudness:` keys — strict, like the rest of the block:
 
@@ -230,13 +232,160 @@ music:
 | `max_tracks` | int | `60` | Hard ceiling on a pool. |
 
 Tools built: `music_play`, `music_control`, `music_status`, `music_outputs`,
-`music_curate`, `music_search`, `music_candidates`, `music_history`, and
-`music_dj` when `dj.enabled`. Stripped on subagent spawn, like `cron_*` and `bluetooth_*`.
+`music_curate`, `music_search`, `music_candidates`, `music_history`,
+`music_dj` when `dj.enabled`, and `music_add` when `staging_dir` is set. Stripped on subagent spawn, like `cron_*` and `bluetooth_*`.
 
+
+### Adding to a library another user owns
+
+`music_add` decides every name itself and refuses rather than guess (it never
+overwrites, never fuses into an existing album unless asked, never invents a
+`(2)` suffix). With `add_command` empty it then copies each file directly,
+which needs the gateway's user to own the library.
+
+A library owned by someone else — a reasonable boundary, since agent `bash` is
+unsandboxed — needs a privileged helper. `music_add` runs, once per file:
+
+```
+<add_command…> <staged file> <Artist/Album/File.ext>
+```
+
+The contract the helper must keep:
+
+- The second argument is relative to the library root, exactly three
+  components. Treat **both arguments as hostile**: if the helper is reached
+  through `sudo`, anything the gateway's user can run, it can run with any
+  arguments.
+- Refuse a source that is not a regular file directly inside a staging
+  subdirectory, and a symlink anywhere.
+- Never overwrite: exit non-zero if anything exists at the destination.
+- Exit 0 only when the file is in place; on failure write the reason to stderr
+  (the tool shows it to the agent) and exit non-zero.
+- Leave the file owned by the library's owner and readable by the gateway's
+  user, which ingests it next.
+
+A reference implementation that keeps it is
+[`contrib/music-add-helper.sh`](../contrib/music-add-helper.sh): set the three
+paths and the two user names at its top, install it root-owned and mode 0755,
+allow the gateway's user to run exactly that path with `sudo`, and set
+`add_command: [/usr/bin/sudo, -n, /path/to/music-add-helper.sh]`.
 
 > The behaviour these keys select — the DJ run sheet, the opposite contracts of
 > search and candidates, output routing, and how loudness is decided — is in
 > [Audio](audio.md).
+
+## `http_api:`
+
+claw's HTTP ingress — one server for every interface (see
+[Architecture](architecture.md#ingress-http-voice-turns-and-service-events)).
+It starts whenever enabled: `GET /inflight` is always mounted (see
+[Operations](operations.md#what-is-in-progress-get-inflight)); `devices:` mount
+`POST /voice/turn`, `sources:` mount `POST /event`.
+
+```yaml
+http_api:
+  enabled: true
+  bind_host: 127.0.0.1      # 0.0.0.0 only if a caller is on another machine
+  bind_port: 11501
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `enabled` | bool | `false` | Master switch. |
+| `bind_host` | str | `0.0.0.0` | Interface to listen on. |
+| `bind_port` | int | `11501` | Port. |
+
+> ⚠ **There is no authentication.** Whatever can reach the port can speak as any
+> configured device or source — text that goes straight into an agent's session.
+> Bind to `127.0.0.1` unless a caller genuinely lives on another machine, and in
+> that case keep the port off untrusted networks.
+
+## `voice:`
+
+The note that keeps replies to spoken turns short and speakable. It's on by
+default; this block only changes or disables it. (Everything about audio belongs
+to the voice stack; see [Voice](voice.md).)
+
+```yaml
+voice:
+  modality_hint: "Speak briefly and plainly."
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `modality_hint` | str | a built-in note | System note added to turns from a `type: voice` endpoint. `""` turns it off. |
+
+Any other key fails the load.
+
+## `devices:`
+
+Voice devices calling `POST /voice/turn`. Each resolves to the agent that answers
+and the session its turns fold into. Building a client for them:
+[Voice](voice.md).
+
+```yaml
+devices:
+  - device_id: kitchen-box
+    name: Kitchen
+    agent: agent-1
+    session: home              # optional; default "home"
+    endpoints:
+      - { id: voice, type: voice, name: Kitchen }
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `device_id` | str | — | What the caller sends as `device_id`. |
+| `name` | str | — | Human label. |
+| `agent` | str | — | Agent that answers. Must exist. |
+| `session` | str | `home` | Session key. Devices sharing one share a transcript. |
+| `endpoints` | list | — | At least one; turns through a `type: voice` endpoint get the speakable-reply note (`voice.modality_hint`). |
+
+## `sources:`
+
+Local services reporting events through `POST /event`. Strict: an unknown key
+**fails the load**.
+
+```yaml
+sources:
+  - id: soulseek
+    agent: agent-1
+    session: music-fetch       # fallback when an event carries no usable reply_to
+    instructions:              # per event kind, prepended to the report
+      staged: Add it with music_add, then tell them in a line what arrived.
+      failed: Read the reasons; retry from another peer if it is worth it.
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `id` | str | — | What the service sends as `source`. Unique. |
+| `agent` | str | — | Agent that handles its events. Must exist. |
+| `session` | str | — | Where an event goes when it is not addressed back to a conversation. May **not** be a session a device uses (a session pins one reply channel). Replies there are recorded, never sent. |
+| `instructions` | map[str, str] | `{}` | What the agent should do about each event `kind`. A kind with no entry arrives as the bare report. |
+
+## `soulseek:`
+
+Optional client for a Soulseek daemon (a separate process that owns the network
+session — see [Setup](setup.md#a-soulseek-daemon)). Builds the `soulseek_search`,
+`soulseek_download`, `soulseek_status`, `soulseek_history` and `soulseek_wishlist` tools for the
+agents in `exposed_to`; absent = no tools. Strict.
+
+```yaml
+soulseek:
+  base_url: http://127.0.0.1:11503
+  exposed_to: [agent-1]
+```
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `base_url` | str | `http://127.0.0.1:11503` | The daemon's API. |
+| `exposed_to` | list[str] | `[]` | Agents granted the tools. Stripped from subagents. |
+| `search_timeout_s` | float | `60` | Deadline for a search (the daemon listens for replies for several seconds). |
+| `call_timeout_s` | float | `15` | Deadline for every other call. |
+
+The daemon reports downloads and wishlist matches through `sources:` — configure a
+source whose `id` matches the daemon's `source_id`. Downloads and wishes started
+in a conversation report back **to that conversation**.
 
 ## `systemone:`
 
@@ -267,12 +416,13 @@ disabled.
 | `enabled` | bool | `false` | Master switch. |
 | `exposed_to` | list[str] | `[]` | Agent ids that get a gate. |
 | `timeout_s` | float | `2.0` | The gate's own scorer deadline. It runs before every eligible turn and a timeout means "let the LLM answer", so this is a latency guarantee to the user rather than a transport setting. Must be > 0. |
-| `min_confidence` | float | `0.8` | Default bar a handler's pick must reach. |
+| `min_probability` | float | `0.85` | The probability a handler's pick must reach, read with the conversation. |
+| `veto_probability` | float | `0.05` | The message read alone, without the conversation, must give the pick at least this or it is vetoed. `0` disables the second read. |
 | `context_turns` | int | `6` | Prior user/assistant messages the service sees with the new one. |
 | `handlers` | list | `[]` | Declarative handlers — each one tool, fixed args, a success check and a reply form. Requires `systemone:`. |
 
-The handler schema (text vs outcomes shape, reply forms, `fallback`,
-per-handler `min_confidence`), validation rules, log lines and tuning method
+The handler schema (text vs outcomes shape, reply forms, `fallback`),
+validation rules, log lines and tuning method
 are in [`docs/decisions.md`](decisions.md). Writing one of your own — whether
 a request fits at all, and how to tell why one is not firing — is in
 [`docs/extending.md`](extending.md#gate-handlers).

@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from claw.screening import Screening, fence_screened
 from claw.tools.base import Tool
 from claw.tools.spool import bound_result
 
@@ -17,7 +18,7 @@ log = logging.getLogger("claw.tools.web_search")
 
 
 async def _run_web_search(
-    searxng_url: str, workspace_dir: Path, args: dict[str, Any],
+    searxng_url: str, workspace_dir: Path, screening: Screening | None, args: dict[str, Any],
 ) -> str:
     query = (args.get("query") or "").strip()
     if not query:
@@ -47,12 +48,17 @@ async def _run_web_search(
         lines.append(f"{i}. {title}\n   {href}\n   {snippet}")
     # Snippet length is SearXNG's call, not ours — a broad query across 30
     # results can run long, so bound it like any other incidental output.
+    # Fenced (and screened, on the full text) before bounding, so a truncated
+    # result keeps both tags and the spooled remainder is fenced and covered
+    # by the same score.
     return bound_result(
-        "\n".join(lines), workspace_dir=workspace_dir, tool="web_search",
+        await fence_screened(screening, "web_search", "\n".join(lines), query=query),
+        workspace_dir=workspace_dir, tool="web_search",
     )
 
 
-def build_web_search_tool(searxng_url: str, workspace_dir: Path) -> Tool:
+def build_web_search_tool(searxng_url: str, workspace_dir: Path,
+                          screening: Screening | None = None) -> Tool:
     return Tool(
         name="web_search",
         description=(
@@ -71,5 +77,5 @@ def build_web_search_tool(searxng_url: str, workspace_dir: Path) -> Tool:
             },
             "required": ["query"],
         },
-        run=functools.partial(_run_web_search, searxng_url, workspace_dir),
+        run=functools.partial(_run_web_search, searxng_url, workspace_dir, screening),
     )

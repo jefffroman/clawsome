@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<!-- Reloads /hls/, which redirects to the newest set as soon as one exists. -->
+<meta http-equiv="refresh" content="15">
+<title>{{TITLE}}</title>
+<style>
+  :root { --bg: #f6f5f2; --card: #ffffff; --fg: #17171a; --mut: #6b6b73; --line: #e2e0da; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #111214; --card: #1b1c20; --fg: #ececee; --mut: #9a9aa3; --line: #2c2d33; }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); }
+  body { font: 17px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         padding: 16px; max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 15px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase;
+       color: var(--mut); margin: 4px 0 14px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 18px; }
+  .big { font-size: 22px; font-weight: 650; margin: 0 0 6px; }
+  .sub { color: var(--mut); margin: 0; }
+</style>
+</head>
+<body>
+<h1>{{TITLE}}</h1>
+<div class="card">
+  <p class="big">Nothing on yet</p>
+  <p class="sub">Ask for a set to play here. This page opens it as soon as it is ready.</p>
+</div>
+</body>
+</html>

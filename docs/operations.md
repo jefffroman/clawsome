@@ -16,6 +16,32 @@ to specific keys point at `docs/configuration.md`.
 | Daily session rotate | At `lifecycle.daily_session_rotate_hour` | Synchronous per session | Final memory_flush, JSONL archived `.reset-<ts>`, caches cleared |
 | Nightly curation (forgetory) | At `memory_curation.hour` (local tz), if `memory_curation.enabled` and the agent collects | Background asyncio task, one bounded turn per file | Deduped/superseded/archived markdown; ephemera moved to `memory/archive/YYYY-MM.md`; a reasoned `claw.curator` line per decision in `claw.log` |
 
+## What is in progress: `GET /inflight`
+
+A turn is not the only work a restart can cut off. Most of the table above
+runs *after* a turn has ended — the flush and compaction spawned at turn end
+(deliberately, so they never contend with the reply), subagents that outlive
+the turn that spawned them, curation, reindexes — and none of it shows in the
+log's `turn starting` / `turn complete` markers. Stop the gateway three seconds
+after `turn complete` and a flush is cut off mid-request.
+
+So the gateway keeps the list itself (`claw.activity`), and the HTTP ingress
+reports it, to loopback callers only:
+
+```
+$ curl -s 127.0.0.1:11501/inflight
+{"busy": true, "work": [{"kind": "flush", "agent": "agent-1",
+  "label": "periodic-growth memory flush of matrix__room",
+  "started_at": "2026-05-03T07:30:02+00:00", "seconds": 2.4}]}
+```
+
+Kinds: `turn`, `flush`, `compaction`, `subagent`, `command`, `recap`,
+`reindex`, `curation`, `dj`. A restart script should wait for `busy: false`
+(bounded, so a wedged task cannot hold it forever) rather than read the log.
+Anything new that starts long-lived work outside a turn must register it —
+`ACTIVITY.track_task(task, …)` for a task, `with ACTIVITY.track(…)` for an
+awaited stretch.
+
 ## Memory_flush in depth
 
 A flush turn passes the agent the *slice of rows added since the previous
@@ -647,16 +673,17 @@ Re-issue after a restart if you need it back.
 | `claw.ollama INFO [<label>] turn N: K tool_call(s) requested` | Tool round-trip. `<label>` shape: `<agent_id>:<kind>[:<peer_or_task>]` — e.g. `agent-1:main:user-1` (user-facing turn from `@user-1:example.org`), `agent-1:flush:periodic-growth:user-1` (background memory flush of that user's session), `agent-1:subagent:persona-3-a1b2c3d4` (subagent one-shot, parent's id + kind + the spawned task_id). At DEBUG verbosity an additional `:<sid>` correlation handle is appended for the matrix call sites (subagent labels stay as-is — the task_id is already a stable correlation handle). If N approaches `max_tool_turns`, the model is in a tool loop. |
 | `WARNING [<agent>] background flush timed out after Xs` | Flush exceeded `turn_timeout_s`. |
 | `claw.main INFO firing job <name>` | Cron-driven inbound being dispatched. |
-| `[<agent>:gate:<peer>] -> <handler> (chosen, <handler> @ 0.92)` | The decision gate answered directly; `turn complete (direct: <handler>, …)` follows. `-> llm (<reason>, …)` means it passed the turn on — `no-handlers`, `none`, `low-confidence` (with the score to tune against) or `scorer-error`. See `docs/decisions.md`. |
+| `[<agent>:gate:<peer>] -> <handler> (chosen, <handler> @ 0.92)` | The decision gate answered directly; `turn complete (direct: <handler>, …)` follows. `-> llm (<reason>, …)` means it passed the turn on — `no-handlers`, `none`, `below-bar` (with the pick's probability), `vetoed` (with `alone <p>`, what the message read alone gave it) or `scorer-error`. See `docs/decisions.md`. |
 
 ### A gate handler never fires
 
 Check, in order: the boot line `[<agent>] gate handlers: …` lists it (a handler
 naming a tool the agent lacks is dropped with an `ERROR`); the turn is
 eligible (one message, `matrix`/`voice`); and the `:gate:` line's reason. A
-steady `low-confidence, <handler> @ 0.7x` means the right pick under the bar —
-tune the description or that handler's `min_confidence` against a measured set
-of utterances and near-misses (`docs/decisions.md` *Tuning*). `scorer-error`
+steady `below-bar, <handler> @ 0.7x` means the right pick under the bar, and
+`vetoed, <handler> @ 0.9x, alone 0.00x` means the message alone did not read as
+that request — tune the description against a measured set of utterances and
+near-misses (`docs/decisions.md` *Tuning*). `scorer-error`
 means the decision service is down, slow (past `gate.timeout_s`) or
 answering in the wrong format; the turn went to the LLM, as designed.
 

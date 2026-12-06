@@ -3,8 +3,9 @@
 A skill lives at ``<workspace>/skills/<name>/``:
 
 * ``SKILL.md`` (required) — markdown protocol injected into the system prompt
-  inside a ``<skill_catalog>`` block. Optional YAML frontmatter sets
-  ``name`` and ``description``.
+  inside a ``<skill_catalog>`` block. Optional frontmatter sets ``name`` and
+  ``description`` — ``key: value`` lines, read as text, not YAML (see
+  ``_parse_frontmatter``).
 * ``tool.py`` (optional) — Python module exporting:
 
   .. code-block:: python
@@ -31,8 +32,6 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
-
-import yaml
 
 from claw.tools.base import Tool
 
@@ -111,22 +110,44 @@ def render_skill_catalog(skills: list[Skill]) -> str:
 
 
 def _parse_frontmatter(text: str) -> tuple[dict[str, Any], str]:
-    """Extract YAML frontmatter between leading ``---`` markers.
+    """Split ``---``-fenced frontmatter off a SKILL.md.
+
+    The header is markdown-file metadata, not YAML, and is read as text: each
+    ``key: value`` line splits at its FIRST colon, and the value is everything
+    after it, verbatim. YAML made prose a syntax hazard — a description saying
+    "from memory: they go through research" was a mapping error, and the whole
+    skill silently left the catalog. An indented line continues the previous
+    value; a value wrapped in matching quotes loses them (headers written for
+    YAML still read the same). Anything else is ignored.
 
     Returns ``({}, text)`` if no frontmatter is present.
     """
-    if not text.startswith("---\n") and not text.startswith("---\r\n"):
+    text = text.replace("\r\n", "\n")
+    if not text.startswith("---\n"):
         return {}, text
-    sep = "\n---\n"
-    end_idx = text.find(sep, 4)
+    end_idx = text.find("\n---\n", 3)
     if end_idx == -1:
-        return {}, text
+        if not text.endswith("\n---"):
+            return {}, text
+        end_idx = len(text) - 4
     fm_text = text[4:end_idx]
-    body = text[end_idx + len(sep):]
-    frontmatter = yaml.safe_load(fm_text) or {}
-    if not isinstance(frontmatter, dict):
-        return {}, text
-    return frontmatter, body
+    body = text[end_idx + 5:]
+    out: dict[str, Any] = {}
+    key: str | None = None
+    for line in fm_text.split("\n"):
+        if key and line[:1] in (" ", "\t") and line.strip():
+            out[key] = f"{out[key]} {line.strip()}".strip()
+            continue
+        k, sep, v = line.partition(":")
+        k = k.strip()
+        if not sep or not k or " " in k:
+            key = None
+            continue
+        key, v = k, v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+            v = v[1:-1]
+        out[key] = v
+    return out, body
 
 
 def _load_tool_py(path: Path, default_name: str, default_description: str) -> Tool:

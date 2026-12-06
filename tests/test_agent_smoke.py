@@ -151,7 +151,7 @@ async def test_cron_turn_is_stateless_and_mirrors_trigger_and_reply(
     cron_sid = session_id("cron", peer)
     trigger = "Remind the user that trash day is tomorrow."
     msg = InboundMessage(
-        peer_id=peer, sender_name="cron", text=trigger, channel="cron",
+        peer_id=peer, sender_name="cron", text=trigger, channel="cron", stateless=True,
     )
     await agent._process_batch(cron_sid, [msg], turn_id="c1")
 
@@ -172,6 +172,26 @@ async def test_cron_turn_is_stateless_and_mirrors_trigger_and_reply(
     assert "cron" in mirrored[0]["content"].lower()
     assert trigger in mirrored[0]["content"], "trigger prompt missing from note"
     assert mirrored[1]["role"] == "assistant" and "hello back" in mirrored[1]["content"]
+
+
+async def test_email_arrival_is_stateless_and_mirrored_as_email(
+    tmp_path, make_cfg, fake_ollama, fake_memory, fake_channel, transcripts
+):
+    """An email arrival takes the cron path (stateless, delivered, mirrored),
+    with a note that says it was an email arrival, not a cron trigger."""
+    agent = _make_agent(tmp_path, make_cfg, fake_ollama, fake_memory,
+                        fake_channel, transcripts)
+    peer = "!room:example.org"
+    sid = session_id("email", peer)
+    msg = InboundMessage(peer_id=peer, sender_name="email", text="New email: em:m:abcd2345",
+                         channel="email", is_event=True, stateless=True, modality="event")
+    await agent._process_batch(sid, [msg], turn_id="e1")
+    assert fake_channel.sent and fake_channel.sent[-1][0] == peer
+    assert transcripts.load(sid) == []
+    mirrored = transcripts.load(session_id("matrix", peer))
+    assert "email arrival notice" in mirrored[0]["content"]
+    assert "cron" not in mirrored[0]["content"].lower()
+    assert "em:m:abcd2345" in mirrored[0]["content"]
 
 
 async def test_matrix_turn_not_mirrored(

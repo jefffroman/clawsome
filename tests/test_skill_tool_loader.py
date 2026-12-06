@@ -93,3 +93,33 @@ async def run(input):
 """)
     tool = _load_tool_py(path, "fallback", "fallback desc")
     assert await tool.run({"x": 42}) == "got 42"
+
+
+# --- SKILL.md frontmatter: text, not YAML ------------------------------------
+
+from claw.skills.loader import _parse_frontmatter, load_skills  # noqa: E402
+
+
+def test_frontmatter_value_may_contain_colons():
+    fm, body = _parse_frontmatter(
+        "---\nname: notes\ndescription: Facts never go in from memory: they go "
+        "through research. Time: 3:00.\n---\n# Body\n")
+    assert fm == {"name": "notes", "description": "Facts never go in from memory: "
+                  "they go through research. Time: 3:00."}
+    assert body == "# Body\n"
+
+
+def test_frontmatter_quotes_continuations_crlf_and_eof_fence():
+    fm, _ = _parse_frontmatter('---\r\nname: "x"\r\ndescription: one\r\n  two\r\n---\r\nb')
+    assert fm == {"name": "x", "description": "one two"}
+    fm, body = _parse_frontmatter("---\nname: y\n---")
+    assert fm == {"name": "y"} and body == ""
+    assert _parse_frontmatter("# no header\n") == ({}, "# no header\n")
+
+
+def test_a_colon_in_the_description_keeps_the_skill_in_the_catalog(tmp_path):
+    d = tmp_path / "skills" / "notes"
+    d.mkdir(parents=True)
+    (d / "SKILL.md").write_text("---\nname: notes\ndescription: a: b\n---\nbody\n")
+    (s,) = load_skills(tmp_path)
+    assert (s.name, s.description) == ("notes", "a: b")

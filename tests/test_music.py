@@ -5,6 +5,7 @@ deployment agent name.
 """
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from pathlib import Path
 
@@ -101,6 +102,20 @@ def test_track_number_prefix_is_not_part_of_the_title(tmp_path):
     root = tmp_path
     t = _parse_track(root, root / "Artist" / "Album" / "07 - Some Song.mp3")
     assert (t.artist, t.album, t.title, t.number) == ("Artist", "Album", "Some Song", 7)
+
+
+@pytest.mark.parametrize("name,title,number", [
+    ("01 - 40 Day Dream.mp3", "40 Day Dream", 1),
+    ("11 - 10 Dollar.flac", "10 Dollar", 11),
+    ("07 - 11 -59.flac", "11 -59", 7),
+    ("02 - 100 Ways.mp3", "100 Ways", 2),
+    ("1-01 Opener.mp3", "Opener", 1),
+    ("2_03 - Closer.mp3", "Closer", 3),
+    ("10 - The Chase.mp3", "The Chase", 10),
+])
+def test_a_title_that_begins_with_a_number_keeps_it(tmp_path, name, title, number):
+    t = _parse_track(tmp_path, tmp_path / "Artist" / "Album" / name)
+    assert (t.title, t.number) == (title, number)
 
 
 def test_percent_encoding_is_undone_for_display_but_not_on_disk(tmp_path):
@@ -910,28 +925,6 @@ def _tr(artist, album, n, album_id, queued=""):
                  album_id=album_id, duration_s=240.0)
 
 
-def test_every_prefix_of_the_interleave_is_as_varied_as_it_can_be():
-    import random
-    from claw.music import interleave
-    a = [_tr("A", f"A{al}", n, al) for al in (1, 2, 3) for n in (1, 2)]
-    b = [_tr("B", "B1", n, 10) for n in (1, 2)]
-    c = [_tr("C", "C1", 1, 20)]
-    order = interleave(a + b + c, {}, random.Random(7))
-    assert {t.artist for t in order[:3]} == {"A", "B", "C"}          # one each first
-    a_picks = [t for t in order if t.artist == "A"]
-    assert len({t.album_id for t in a_picks[:3]}) == 3               # A spread over records
-    assert sorted(order, key=id) == sorted(a + b + c, key=id)        # nothing lost
-
-
-def test_within_a_record_never_queued_comes_first():
-    import random
-    from claw.music import interleave
-    ts = [_tr("A", "A1", n, 1) for n in (1, 2, 3)]
-    queued = {ts[0].path: "2026-09-01T00:00:00+00:00", ts[1].path: "2026-09-05T00:00:00+00:00"}
-    for seed in range(5):
-        assert interleave(ts, queued, random.Random(seed))[0] is ts[2]
-
-
 async def _cands(built, **args):
     return await built["music_candidates"].run(args)
 
@@ -975,6 +968,40 @@ async def test_an_unknown_artist_is_refused_not_guessed(playing):
     built, _, _ = playing
     out = await _cands(built, artist="nobody at all")
     assert out.startswith("error: no artist matching") and "music_search" in out
+
+
+async def test_a_narrow_crate_is_listed_as_drawn_not_grouped_by_artist(playing, monkeypatch):
+    """Grouped by artist, neighbouring lines were the same band and sets came
+    back in pairs; drawn, two pulls of the same crate come out differently."""
+    import random
+    from claw.tools import music as tool
+    built, _, _ = playing
+    seen = set()
+    for seed in range(10):
+        monkeypatch.setattr(tool, "_RNG", random.Random(seed))
+        out = await _cands(built, artist="motorhead, ac/dc", limit=20)
+        artists = [line.split("  ")[2].split(" — ")[0] for line in out.splitlines()
+                   if line.startswith("  t:")]
+        assert len(set(artists)) == 2 and len(artists) >= 4
+        seen.add(tuple(artists))
+    assert any(list(o) != sorted(o) and list(o) != sorted(o, reverse=True) for o in seen)
+    assert len(seen) > 1
+
+
+async def test_each_line_says_when_its_track_record_and_artist_last_played(playing):
+    """The track played is left out, but its artist is still shown as just
+    heard: the dates come from the whole history, not from what the crate kept."""
+    import re
+    built, _, _ = playing
+    await built["music_play"].run({"query": "overkill", "output": "room-a"})
+    out = await _cands(built, artist="motorhead", limit=20)
+    assert "1 queued in the last" in out
+    rows = [line for line in out.splitlines() if line.startswith("  t:")]
+    assert rows and "Overkill" not in "\n".join(rows)
+    assert all(re.search(r"artist \d+m ago", r) for r in rows)
+    other = await _cands(built, artist="ac/dc", limit=20)
+    assert all("track never, record never, artist never" in r
+               for r in other.splitlines() if r.startswith("  t:"))
 
 
 async def test_a_short_pool_says_it_is_everything(playing):
@@ -1025,35 +1052,101 @@ async def test_handles_and_a_query_together_are_refused(playing, lib, library_ro
 
 # --- music_dj -------------------------------------------------------------------
 
+class FakeMpv:
+    """Enough of mpv's playlist for a DJ set: entry ids, replace, append,
+    remove, clear — so 'is this still my queue' is tested against the real
+    question rather than a stub that always says yes."""
+
+    def __init__(self):
+        self.playlist: list[dict] = []
+        self.next_id = 1
+        self.calls: list[list] = []
+
+    def _one(self, c):
+        if c[0] == "loadfile":
+            if c[2] == "replace":
+                self.playlist = []
+            entry = {"filename": c[1], "id": self.next_id}
+            if not self.playlist:
+                entry["current"] = True
+            self.next_id += 1
+            self.playlist.append(entry)
+            return {"playlist_entry_id": entry["id"]}
+        if c[0] == "playlist-remove":
+            self.playlist.pop(c[1])
+        if c[0] in ("stop", "playlist-clear"):
+            self.playlist = []
+        if c[0] == "get_property":
+            cur = next((i for i, e in enumerate(self.playlist) if e.get("current")), None)
+            return {
+                "playlist": [dict(e) for e in self.playlist],
+                "path": self.playlist[cur]["filename"] if cur is not None else None,
+                "idle-active": cur is None,
+                "pause": False,
+                "playlist-pos-1": cur + 1 if cur is not None else None,
+                "playlist-count": len(self.playlist),
+                "time-pos": 1, "duration": 5,
+                "audio-device": BT.mpv_device,
+            }.get(c[1])
+        return None
+
+    async def ipc(self, sock, commands, timeout=10.0):
+        out = []
+        for c in commands:
+            self.calls.append(list(c))
+            out.append({"error": "success", "data": self._one(c)})
+        return out
+
+    def foreign_append(self, filename="/elsewhere/other.mp3"):
+        self.playlist.append({"filename": filename, "id": self.next_id})
+        self.next_id += 1
+
+
+async def _settle():
+    """Let a set's background renders finish."""
+    from claw.tools import music as tools_mod
+    while tools_mod._DJ_TASKS:
+        await asyncio.gather(*list(tools_mod._DJ_TASKS), return_exceptions=True)
+
+
 @pytest.fixture
-def dj(cfg, library_root, tmp_path, monkeypatch, ipc_calls):
-    """Tools with the DJ enabled; rendering faked, recorded in `rendered`."""
+def dj(cfg, library_root, tmp_path, monkeypatch):
+    """Tools with the DJ enabled; rendering faked and recorded in `rendered`
+    as (text, voice); mpv simulated (its commands land in `calls`)."""
     from claw import dj as dj_mod
     from claw.config import DjConfig
-    rendered: list[list[str]] = []
+    from claw.tools import music as tools_mod
+    rendered: list[tuple[str, str]] = []
+    mpv = FakeMpv()
+    monkeypatch.setattr(music_mod, "ipc", mpv.ipc)
+    monkeypatch.setattr(tools_mod, "_DJ_SETS", {})
 
-    async def fake_render(self, lines):
-        rendered.append(list(lines))
-        session = self.cfg.render_dir / f"s{len(rendered)}"
-        session.mkdir(parents=True, exist_ok=True)
-        clips = []
-        for i, text in enumerate(lines, 1):
-            p = session / f"{i:02d}.wav"
-            p.write_bytes(b"")
-            clips.append(dj_mod.Clip(path=p, text=text, duration_s=5.0))
-        return clips
+    async def fake_render_one(self, text, voice, session, n, **kw):
+        rendered.append((text, voice))
+        p = session / f"{n:02d}.wav"
+        p.write_bytes(b"")
+        return dj_mod.Clip(path=p, text=text, duration_s=5.0)
 
-    monkeypatch.setattr(dj_mod.Announcer, "render", fake_render)
+    monkeypatch.setattr(dj_mod.Announcer, "render_one", fake_render_one)
     c = replace(cfg, library_root=library_root,
-                dj=DjConfig(enabled=True, render_dir=tmp_path / "dj"))
+                dj=DjConfig(enabled=True, tts_uri="tcp://127.0.0.1:9", voice="house",
+                            voices={"house": "the house voice", "guest": "a guest"},
+                            render_dir=tmp_path / "dj"))
     monkeypatch.setattr("claw.tools.music.Player",
                         lambda cc, b: FakePlayer(cc, devices={BT.mpv_device, WIRED.mpv_device},
                                                  bt_table={"--is-connected": (0, "1", "")}))
-    return build_music_tools(c, Path("/nonexistent/blueutil"), "example"), rendered, ipc_calls, c
+    built = build_music_tools(c, Path("/nonexistent/blueutil"), "example")
+    yield built, rendered, mpv.calls, c, mpv
+    for t in list(tools_mod._DJ_TASKS):
+        t.cancel()
 
 
 def _h(lib, root, title):
     return next(t.handle for t in lib.tracks(root) if t.title == title)
+
+
+def _loads(calls):
+    return ["link" if "/dj/" in x[1] else Path(x[1]).stem for x in calls if x[0] == "loadfile"]
 
 
 async def test_music_dj_exists_only_when_the_dj_is_enabled(tools, dj):
@@ -1063,22 +1156,235 @@ async def test_music_dj_exists_only_when_the_dj_is_enabled(tools, dj):
 
 
 async def test_a_run_sheet_queues_each_link_before_its_track(dj, lib, library_root):
-    built, rendered, calls, c = dj
+    built, rendered, calls, c, _ = dj
     out = await built["music_dj"].run({"output": "room-a", "set": [
         {"say": "Evening."},
         {"play": _h(lib, library_root, "Overkill")},
         {"say": "That was Motörhead. Here's AC/DC.", "play": _h(lib, library_root, "Hells Bells")},
         {"say": "That's me for now."},
     ]})
-    assert rendered == [["Evening.", "That was Motörhead. Here's AC/DC.", "That's me for now."]]
-    loads = [c_[1] for c_ in calls if c_[0] == "loadfile"]
-    kinds = ["link" if "/dj/" in p else Path(p).stem for p in loads]
-    assert kinds == ["link", "01 - Overkill", "link", "01 - Hells Bells", "link"]
-    assert "2 tracks and 3 links" in out and "8:15" in out     # 8:00 of music + 15 s of talk
+    await _settle()
+    assert rendered == [("Evening.", "house"), ("That was Motörhead. Here's AC/DC.", "house"),
+                        ("That's me for now.", "house")]
+    assert _loads(calls) == ["link", "01 - Overkill", "link", "01 - Hells Bells", "link"]
+    assert "2 tracks and 3 links" in out and "8:00 of music" in out
+    assert "2 links still rendering" in out
+
+
+async def test_a_standalone_link_mid_set_survives_its_own_music(dj, lib, library_root):
+    """A `say` entry of its own between records must still be in the queue
+    once its music is appended — not taken for a trailing sign-off."""
+    built, _, _, _, mpv = dj
+    await built["music_dj"].run({"output": "room-a", "set": [
+        {"say": "Evening."},
+        {"play": _h(lib, library_root, "Overkill")},
+        {"say": "That was Motörhead. Here's AC/DC."},
+        {"play": _h(lib, library_root, "Hells Bells")},
+        {"say": "That's me for now."},
+    ]})
+    await _settle()
+    names = ["link" if "/dj/" in e["filename"] else Path(e["filename"]).stem
+             for e in mpv.playlist]
+    assert names == ["link", "01 - Overkill", "link", "01 - Hells Bells", "link"]
+
+
+async def test_only_the_opening_is_rendered_before_the_music_starts(dj, lib, library_root, monkeypatch):
+    from claw import dj as dj_mod
+    built, rendered, calls, _, _ = dj
+    gate = asyncio.Event()
+    real = dj_mod.Announcer.render_one
+
+    async def slow_after_first(self, text, voice, session, n, **kw):
+        if n > 1:
+            await gate.wait()
+        return await real(self, text, voice, session, n)
+
+    monkeypatch.setattr(dj_mod.Announcer, "render_one", slow_after_first)
+    await built["music_dj"].run({"output": "room-a", "set": [
+        {"say": "Evening.", "play": _h(lib, library_root, "Overkill")},
+        {"say": "And now AC/DC.", "play": _h(lib, library_root, "Hells Bells")},
+    ]})
+    # Returned with the opening playing; the second link is still rendering.
+    assert _loads(calls) == ["link", "01 - Overkill"]
+    status = await built["music_status"].run({})
+    assert "1 DJ link of the set still rendering" in status
+    assert "next: Motörhead — Overkill" in status
+    gate.set()
+    await _settle()
+    assert _loads(calls) == ["link", "01 - Overkill", "link", "01 - Hells Bells"]
+
+
+async def test_a_set_that_opens_with_music_starts_before_any_render(dj, lib, library_root, monkeypatch):
+    from claw import dj as dj_mod
+    built, rendered, calls, _, _ = dj
+    gate = asyncio.Event()
+    real = dj_mod.Announcer.render_one
+
+    async def blocked(self, *a, **kw):
+        await gate.wait()
+        return await real(self, *a)
+
+    monkeypatch.setattr(dj_mod.Announcer, "render_one", blocked)
+    out = await built["music_dj"].run({"output": "room-a", "set": [
+        {"play": _h(lib, library_root, "Overkill")},
+        {"say": "That was Motörhead.", "play": _h(lib, library_root, "Hells Bells")},
+    ]})
+    assert out.startswith("playing a DJ set") and _loads(calls) == ["01 - Overkill"]
+    gate.set()
+    await _settle()
+    assert _loads(calls) == ["01 - Overkill", "link", "01 - Hells Bells"]
+
+
+async def test_a_link_that_will_not_render_is_left_out_and_its_music_plays(dj, lib, library_root, monkeypatch):
+    from claw import dj as dj_mod
+    built, rendered, calls, _, mpv = dj
+    real = dj_mod.Announcer.render_one
+
+    async def flaky(self, text, voice, session, n, **kw):
+        if text == "Broken.":
+            raise dj_mod.RenderFailed("the TTS server went away")
+        return await real(self, text, voice, session, n)
+
+    monkeypatch.setattr(dj_mod.Announcer, "render_one", flaky)
+    await built["music_dj"].run({"output": "room-a", "set": [
+        {"say": "Evening.", "play": _h(lib, library_root, "Overkill")},
+        {"say": "Broken.", "play": _h(lib, library_root, "Hells Bells")},
+    ]})
+    await _settle()
+    assert _loads(calls) == ["link", "01 - Overkill", "01 - Hells Bells"]
+    status = await built["music_status"].run({})
+    assert "left out of the DJ set" in status and "the TTS server went away" in status
+
+
+async def test_a_failed_opening_still_plays_its_music(dj, lib, library_root, monkeypatch):
+    from claw import dj as dj_mod
+    built, _, calls, _, _ = dj
+
+    async def broken(self, *a, **kw):
+        raise dj_mod.RenderFailed("the TTS server is down")
+
+    monkeypatch.setattr(dj_mod.Announcer, "render_one", broken)
+    out = await built["music_dj"].run({"output": "room-a", "set": [
+        {"say": "Evening.", "play": _h(lib, library_root, "Overkill")}]})
+    assert out.startswith("playing a DJ set") and "the TTS server is down" in out
+    assert _loads(calls) == ["01 - Overkill"]
+
+
+async def test_a_lone_link_that_will_not_render_queues_nothing(dj, monkeypatch):
+    from claw import dj as dj_mod
+    built, _, calls, _, _ = dj
+
+    async def broken(self, *a, **kw):
+        raise dj_mod.RenderFailed("the TTS server is down")
+
+    monkeypatch.setattr(dj_mod.Announcer, "render_one", broken)
+    out = await built["music_dj"].run({"set": [{"say": "Goodnight."}], "append": True,
+                                      "output": "room-a"})
+    assert "could not be rendered" in out and "Nothing was queued" in out
+    assert _loads(calls) == []
+
+
+@pytest.mark.parametrize("change", ["quiet", "replaced", "foreign append"])
+async def test_a_set_stops_appending_once_the_queue_is_not_its_own(dj, lib, library_root, monkeypatch, change):
+    from claw import dj as dj_mod
+    built, _, calls, _, mpv = dj
+    gate = asyncio.Event()
+    real = dj_mod.Announcer.render_one
+
+    async def slow_after_first(self, text, voice, session, n, **kw):
+        if n > 1:
+            await gate.wait()
+        return await real(self, text, voice, session, n)
+
+    monkeypatch.setattr(dj_mod.Announcer, "render_one", slow_after_first)
+    await built["music_dj"].run({"output": "room-a", "set": [
+        {"say": "Evening.", "play": _h(lib, library_root, "Overkill")},
+        {"say": "And now AC/DC.", "play": _h(lib, library_root, "Hells Bells")},
+    ]})
+    if change == "quiet":
+        await built["music_control"].run({"action": "stop"})
+    elif change == "replaced":
+        await built["music_play"].run({"handles": [_h(lib, library_root, "Overkill")]})
+    else:
+        mpv.foreign_append()
+    before = list(mpv.playlist)
+    gate.set()
+    await _settle()
+    assert mpv.playlist == before          # nothing landed in someone else's queue
+
+
+
+# --- a later link's timeout is the music ahead of it ---------------------
+
+async def _timeouts(built, lib, library_root, monkeypatch) -> dict:
+    from claw import dj as dj_mod
+    real = dj_mod.Announcer.render_one
+    seen: dict[int, float | None] = {}
+
+    async def spy(self, text, voice, session, n, **kw):
+        seen[n] = kw.get("timeout")
+        return await real(self, text, voice, session, n)
+
+    monkeypatch.setattr(dj_mod.Announcer, "render_one", spy)
+    await built["music_dj"].run({"output": "room-a", "set": [
+        {"say": "Evening.", "play": _h(lib, library_root, "Overkill")},
+        {"say": "And now AC/DC.", "play": _h(lib, library_root, "Hells Bells")},
+        {"say": "One more.", "play": _h(lib, library_root, "Shoot to Thrill")},
+    ]})
+    await _settle()
+    return seen
+
+
+async def test_a_later_link_has_the_music_ahead_of_it(dj, lib, library_root, monkeypatch):
+    """The opening keeps the flat bound — playback waits on it. Each later
+    link may take as long as the set's music before it runs, from metadata:
+    2026-11-23, links with minutes of music ahead were dropped at a flat 60 s."""
+    seen = await _timeouts(dj[0], lib, library_root, monkeypatch)
+    assert seen[1] is None                                     # render_timeout_s
+    assert seen[2] == pytest.approx(240 - tools_mod.DJ_LINK_MARGIN_S, abs=1)
+    assert seen[3] == pytest.approx(480 - tools_mod.DJ_LINK_MARGIN_S, abs=1)
+
+
+async def test_a_later_link_never_gets_less_than_the_flat_bound(dj, lib, library_root, monkeypatch):
+    monkeypatch.setattr(tools_mod, "DJ_LINK_MARGIN_S", 10_000.0)
+    built, _, _, c, _ = dj
+    seen = await _timeouts(built, lib, library_root, monkeypatch)
+    assert seen[2] == seen[3] == c.dj.render_timeout_s
+
+
+async def test_the_agent_can_pick_another_voice(dj, lib, library_root):
+    built, rendered, _, _, _ = dj
+    out = await built["music_dj"].run({"output": "room-a", "voice": "guest", "set": [
+        {"say": "Evening.", "play": _h(lib, library_root, "Overkill")}]})
+    assert rendered == [("Evening.", "guest")] and "in the guest voice" in out
+
+
+async def test_an_unknown_voice_queues_nothing(dj, lib, library_root):
+    built, rendered, calls, _, _ = dj
+    out = await built["music_dj"].run({"output": "room-a", "voice": "nobody", "set": [
+        {"say": "Evening.", "play": _h(lib, library_root, "Overkill")}]})
+    assert "no DJ voice called 'nobody'" in out and "house, guest" in out
+    assert rendered == [] and _loads(calls) == []
+
+
+async def test_the_voice_menu_comes_from_config(dj):
+    schema = dj[0]["music_dj"].input_schema["properties"]["voice"]
+    assert schema["enum"] == ["house", "guest"]
+    assert "house voice (house)" in schema["description"] and "guest: a guest." in schema["description"]
+
+
+async def test_too_many_links_is_refused_before_rendering(dj, lib, library_root):
+    built, rendered, _, c, _ = dj
+    built2 = build_music_tools(replace(c, dj=replace(c.dj, max_links=1)),
+                               Path("/nonexistent/blueutil"), "example")
+    out = await built2["music_dj"].run({"output": "room-a", "set": [
+        {"say": "One.", "play": _h(lib, library_root, "Overkill")},
+        {"say": "Two.", "play": _h(lib, library_root, "Hells Bells")}]})
+    assert "more than the 1 allowed" in out and rendered == []
 
 
 async def test_links_play_at_unity_even_when_normalising(dj, lib, library_root):
-    _, _, calls, c = dj
+    _, _, calls, c, _ = dj
     built = build_music_tools(replace(c, loudness=LD), Path("/nonexistent/blueutil"), "example")
     await built["music_dj"].run({"output": "room-a", "set": [
         {"say": "Here we go.", "play": _h(lib, library_root, "Hells Bells")}]})
@@ -1089,18 +1395,18 @@ async def test_links_play_at_unity_even_when_normalising(dj, lib, library_root):
 
 
 async def test_one_bad_handle_renders_and_queues_nothing(dj, lib, library_root):
-    built, rendered, calls, _ = dj
+    built, rendered, calls, _, _ = dj
     out = await built["music_dj"].run({"output": "room-a", "set": [
         {"say": "First.", "play": _h(lib, library_root, "Overkill")},
         {"say": "Second.", "play": "t:zzzzzzzz"},
     ]})
     assert out.startswith("error: nothing was queued") and "t:zzzzzzzz" in out
-    assert rendered == [] and not [x for x in calls if x[0] == "loadfile"]
+    assert rendered == [] and _loads(calls) == []
 
 
 @pytest.mark.parametrize("play", ["ar:1", "overkill"])
 async def test_only_track_and_record_handles_can_be_djd(dj, play):
-    built, rendered, _, _ = dj
+    built, rendered, _, _, _ = dj
     out = await built["music_dj"].run({"set": [{"say": "Hi.", "play": play}]})
     assert "not a track or record handle" in out and rendered == []
 
@@ -1110,7 +1416,7 @@ async def test_a_record_plays_whole_in_order_at_one_gain(dj, lib, library_root):
     # order, at the single figure music_play would give it — so its own quiet
     # and loud tracks keep their relationship — while a lone track beside it
     # still gets its own.
-    _, rendered, calls, c = dj
+    _, rendered, calls, c, _ = dj
     built = build_music_tools(replace(c, loudness=LD), Path("/nonexistent/blueutil"), "example")
     record = [t for t in lib.tracks(library_root) if t.album == "Ace of Spades"]
     record.sort(key=lambda t: t.number)
@@ -1118,9 +1424,9 @@ async def test_a_record_plays_whole_in_order_at_one_gain(dj, lib, library_root):
         {"say": "Here's a whole record.", "play": f"al:{record[0].album_id}"},
         {"say": "And one more.", "play": _h(lib, library_root, "Hells Bells")},
     ]})
+    await _settle()
     loads = [x for x in calls if x[0] == "loadfile"]
-    names = ["link" if "/dj/" in x[1] else Path(x[1]).stem for x in loads]
-    assert names == ["link", *[Path(t.path).stem for t in record], "link", "01 - Hells Bells"]
+    assert _loads(calls) == ["link", *[Path(t.path).stem for t in record], "link", "01 - Hells Bells"]
     one = f"volume-gain={album_gain_db(record, LD):.2f}"
     assert [x[4] for x in loads[1:1 + len(record)]] == [one] * len(record)
     assert loads[-1][4] == "volume-gain=-4.00"          # the lone track, its own gain
@@ -1128,21 +1434,21 @@ async def test_a_record_plays_whole_in_order_at_one_gain(dj, lib, library_root):
 
 
 async def test_an_unknown_record_handle_queues_nothing(dj):
-    built, rendered, calls, _ = dj
+    built, rendered, calls, _, _ = dj
     out = await built["music_dj"].run({"set": [{"say": "Hi.", "play": "al:99999"}]})
     assert "no such handle al:99999" in out
-    assert rendered == [] and not [x for x in calls if x[0] == "loadfile"]
+    assert rendered == [] and _loads(calls) == []
 
 
 async def test_two_links_with_no_track_between_are_refused(dj, lib, library_root):
-    built, rendered, _, _ = dj
+    built, rendered, _, _, _ = dj
     out = await built["music_dj"].run({"set": [
         {"say": "One."}, {"say": "Two.", "play": _h(lib, library_root, "Overkill")}]})
     assert "two links with no track between" in out and rendered == []
 
 
 async def test_a_set_of_only_talk_needs_append(dj):
-    built, rendered, calls, _ = dj
+    built, rendered, calls, _, _ = dj
     refused = await built["music_dj"].run({"set": [{"say": "Goodnight."}]})
     assert refused.startswith("error: a set with no tracks") and rendered == []
     ok = await built["music_dj"].run({"set": [{"say": "Goodnight."}], "append": True,
@@ -1151,28 +1457,14 @@ async def test_a_set_of_only_talk_needs_append(dj):
 
 
 async def test_minutes_are_checked_before_anything_is_rendered(dj, lib, library_root):
-    built, rendered, calls, _ = dj
+    built, rendered, calls, _, _ = dj
     two = [{"play": _h(lib, library_root, "Overkill")},
            {"play": _h(lib, library_root, "Hells Bells")}]            # 8 min of music
     out = await built["music_dj"].run({"set": two, "minutes": 20, "output": "room-a"})
     assert "runs 8:00 of music against the 20 min" in out and "add about 12 min" in out
-    assert rendered == [] and not [x for x in calls if x[0] == "loadfile"]
+    assert rendered == [] and _loads(calls) == []
     ok = await built["music_dj"].run({"set": two, "minutes": 8.5, "output": "room-a"})
     assert ok.startswith("playing a DJ set")
-
-
-async def test_a_render_failure_queues_nothing(dj, lib, library_root, monkeypatch):
-    from claw import dj as dj_mod
-    built, _, calls, _ = dj
-
-    async def broken(self, lines):
-        raise dj_mod.RenderFailed("piper is missing")
-
-    monkeypatch.setattr(dj_mod.Announcer, "render", broken)
-    out = await built["music_dj"].run({"output": "room-a", "set": [
-        {"say": "Hi.", "play": _h(lib, library_root, "Overkill")}]})
-    assert "piper is missing" in out and "Nothing was queued" in out
-    assert not [x for x in calls if x[0] == "loadfile"]
 
 
 # --- the seam: a trailing sign-off, and a link in status ---------------------------
@@ -1201,7 +1493,7 @@ def _signoff(c):
 
 
 async def test_appending_drops_a_trailing_signoff(dj, mpv_state, lib, library_root):
-    built, _, _, c = dj
+    built, _, _, c, _ = dj
     state, calls = mpv_state
     state["playlist"] = [{"filename": "/lib/a.mp3", "current": True}, {"filename": _signoff(c)}]
     await built["music_play"].run({"handles": [_h(lib, library_root, "Overkill")], "append": True})
@@ -1210,7 +1502,7 @@ async def test_appending_drops_a_trailing_signoff(dj, mpv_state, lib, library_ro
 
 
 async def test_a_signoff_being_spoken_is_not_cut_off(dj, mpv_state, lib, library_root):
-    built, _, _, c = dj
+    built, _, _, c, _ = dj
     state, calls = mpv_state
     state["playlist"] = [{"filename": "/lib/a.mp3"}, {"filename": _signoff(c), "current": True}]
     await built["music_play"].run({"handles": [_h(lib, library_root, "Overkill")], "append": True})
@@ -1218,7 +1510,7 @@ async def test_a_signoff_being_spoken_is_not_cut_off(dj, mpv_state, lib, library
 
 
 async def test_status_says_the_dj_is_talking_and_what_comes_next(dj, mpv_state, lib, library_root):
-    built, _, _, c = dj
+    built, _, _, c, _ = dj
     state, _ = mpv_state
     link = _signoff(c)
     overkill = next(t for t in lib.tracks(library_root) if t.title == "Overkill")
@@ -1704,3 +1996,55 @@ async def test_a_play_takes_a_level_written_as_a_string(playing, device_volumes)
     device_volumes[BT.mpv_device] = 100
     await built["music_play"].run({"query": "ace of spades", "output": "room-a", "volume": "60"})
     assert device_volumes.sets == [(BT.mpv_device, 60)]
+
+
+async def _two_link_set_with_a_slow_second_link(dj, lib, library_root, monkeypatch):
+    from claw import dj as dj_mod
+    built = dj[0]
+    real = dj_mod.Announcer.render_one
+
+    async def slow_after_first(self, text, voice, session, n, **kw):
+        if n > 1:
+            await asyncio.sleep(0.05)
+        return await real(self, text, voice, session, n)
+
+    monkeypatch.setattr(dj_mod.Announcer, "render_one", slow_after_first)
+    await built["music_dj"].run({"output": "room-a", "set": [
+        {"say": "Evening.", "play": _h(lib, library_root, "Overkill")},
+        {"say": "And now AC/DC.", "play": _h(lib, library_root, "Hells Bells")},
+    ]})
+
+
+async def test_an_append_waits_for_a_set_still_queuing(dj, lib, library_root, monkeypatch):
+    # Without the wait the set would see the append as a foreign tail and drop
+    # its last link, and the appended music would land mid-set.
+    built, _, calls, _, _ = dj
+    await _two_link_set_with_a_slow_second_link(dj, lib, library_root, monkeypatch)
+    await built["music_play"].run({"handles": [_h(lib, library_root, "Overkill")], "append": True})
+    assert _loads(calls) == ["link", "01 - Overkill", "link", "01 - Hells Bells", "01 - Overkill"]
+
+
+async def test_a_dj_append_waits_for_the_set_before_it(dj, lib, library_root, monkeypatch):
+    built, rendered, calls, _, _ = dj
+    await _two_link_set_with_a_slow_second_link(dj, lib, library_root, monkeypatch)
+    await built["music_dj"].run({"append": True, "set": [
+        {"say": "That was AC/DC. One more.", "play": _h(lib, library_root, "Overkill")}]})
+    await _settle()
+    assert _loads(calls) == ["link", "01 - Overkill", "link", "01 - Hells Bells",
+                             "link", "01 - Overkill"]
+
+
+# --- entry_gains: the one gain rule mpv and HLS share --------------------
+
+def test_entry_gains_is_the_rule_player_play_applies():
+    from claw.music import album_gain_db, entry_gains, gain_db
+    loud, quiet, link = _t(-8.0, 1.0), _t(-16.0, -6.0), Path("link.wav")
+    per = entry_gains([loud, link, quiet], LD)
+    assert per == [gain_db(-8.0, 1.0, LD), 0.0, gain_db(-16.0, -6.0, LD)]
+    album = entry_gains([loud, quiet], LD, album_gain=True)
+    assert album == [album_gain_db([loud, quiet], LD)] * 2
+    mixed = entry_gains([loud, link, quiet], LD, gains=[-2.5, 9.0, None])
+    assert mixed == [-2.5, 0.0, gain_db(-16.0, -6.0, LD)]   # a link stays at unity
+    off = LoudnessConfig(normalize=False)
+    assert entry_gains([loud, quiet], off) == [0.0, 0.0]
+    assert entry_gains([loud, quiet], off, album_gain=True) == [0.0, 0.0]

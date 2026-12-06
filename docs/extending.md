@@ -409,7 +409,8 @@ reason is the diagnosis:
 |---|---|
 | `no-handlers` | none bound — look for an ERROR at startup |
 | `none` | the scorer chose the LLM, or named a handler that is not bound |
-| `low-confidence` | it picked yours but under the bar |
+| `below-bar` | it picked yours, in context, under `min_probability` |
+| `vetoed` | it picked yours, but the message read alone ruled it out |
 | `scorer-error` | unreachable, timed out, or a bad response |
 | `ineligible` | not a single human turn (cron, batched, subagent) |
 
@@ -419,9 +420,11 @@ lacks, whose tool has no structured `data` when `outcomes` is used, or that
 passes an argument the tool does not declare — or its description is too close
 to another one for the scorer to separate them.
 
-Tune `min_confidence` per handler rather than globally when one action
-deserves a higher bar than the rest. Anything that clears a queue, spends
-money or is otherwise hard to undo should sit well above the default.
+There is deliberately no per-handler bar. A higher bar for a destructive
+action does not separate a request from a remark *about* that action — in
+context the two can score the same — while the veto does. If a handler's
+pick keeps landing just under the bar, fix its description against a
+measured set, not the threshold.
 
 ### What a handler must never do
 

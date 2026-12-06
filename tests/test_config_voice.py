@@ -94,10 +94,28 @@ def test_voice_block_parses_modality_hint(tmp_path):
     assert cfg.voice.modality_hint == "speak briefly"
 
 
-def test_no_voice_block_is_none(tmp_path):
+def test_no_voice_block_still_steers_voice_turns(tmp_path):
+    # The trap this replaces: an absent (or empty) block used to mean NO hint,
+    # so a voice device configured without one had markdown read aloud.
     cfg = _load(tmp_path)
-    assert cfg.voice is None
+    assert "voice channel" in cfg.voice.modality_hint.lower()
     assert cfg.http_api is None
+
+
+@pytest.mark.parametrize("block", [None, {}])
+def test_an_empty_voice_block_means_the_default_hint(block):
+    assert "voice channel" in config._parse_voice_service(block).modality_hint.lower()
+
+
+def test_an_empty_hint_turns_steering_off():
+    assert config._parse_voice_service({"modality_hint": ""}).modality_hint == ""
+
+
+def test_retired_audio_keys_in_the_voice_block_fail_the_load():
+    # Old example configs carried the audio server's keys here; claw read none of
+    # them, so a user believed they had configured an audio server and a token.
+    with pytest.raises(ValueError, match="unknown key"):
+        config._parse_voice_service({"bind_port": 11500, "auth_token_file": "/x"})
 
 
 def test_voice_service_default_hint_present():
@@ -158,7 +176,7 @@ def test_agent_voice_key_ignored(tmp_path):
     # not parsed into config.
     p = tmp_path / "claw.yaml"
     body = _yaml(tmp_path)
-    body += "    voice:\n      piper_voice: en_US-libritts-high\n"
+    body += "    voice:\n      tts_voice: some-voice\n"
     p.write_text(body)
     cfg = config.load(p)
     assert not hasattr(cfg.agents[0], "voice")

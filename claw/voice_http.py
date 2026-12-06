@@ -19,8 +19,8 @@ Wire contract (``POST <http_bind>/voice/turn``, JSON):
 claw resolves ``device_id`` → bound agent + endpoint via the ``devices:``
 config, derives the turn's **modality** from the endpoint's ``type`` (so the
 voice speakable-reply hint is config-driven, not asserted by the caller),
-dispatches through the normal agent path (shared ``"home"`` session,
-coalescing, memory — all unchanged), and blocks on the reply.
+dispatches through the normal agent path (the device's configured session —
+``"home"`` unless set — coalescing, memory), and blocks on the reply.
 
 The reply round-trips through the standard agent outbound path: the agent
 calls ``channel.send(peer_id, text)`` on the :class:`HttpReplyChannel`
@@ -28,7 +28,8 @@ registered (by ``main.py``) under the ``"voice"`` channel name, which resolves
 the per-request future this handler is awaiting. Each request gets a unique
 ``peer_id`` (``http:<uuid>``), so concurrent turns don't cross.
 
-Stood up when ``HttpApiConfig.enabled``. claw runs no audio: mic capture, wake,
+Mounted on claw's ingress (``claw.ingress``) when ``HttpApiConfig.enabled`` and
+devices are configured. claw runs no audio: mic capture, wake,
 STT, and TTS all live in the external voice stack, which is one client of this
 endpoint. The ``HttpReplyChannel`` is registered under the ``"voice"`` channel
 name; nothing else claims it (claw has no WS voice channel).
@@ -40,7 +41,6 @@ import asyncio
 import json
 import logging
 import uuid
-from contextlib import suppress
 from typing import AsyncContextManager
 
 from claw.channel.base import InboundHandler, InboundMessage, no_typing
@@ -116,51 +116,26 @@ def _err(status: int, message: str):
     return web.json_response({"error": message}, status=status)
 
 
-class VoiceHttpServer:
-    """Minimal aiohttp server exposing ``POST /voice/turn``."""
+class VoiceTurn:
+    """The ``POST /voice/turn`` interface, mounted on :class:`claw.ingress.Ingress`."""
 
     def __init__(
         self,
         *,
-        bind_host: str,
-        bind_port: int,
         devices: dict[str, DeviceConfig],
         handlers: dict[str, InboundHandler],
         reply_channel: HttpReplyChannel,
         reply_timeout_s: float = _REPLY_TIMEOUT_S,
     ) -> None:
-        self.bind_host = bind_host
-        self.bind_port = bind_port
         self.devices = dict(devices)
         self.handlers = dict(handlers)
         self.reply_channel = reply_channel
         self.reply_timeout_s = reply_timeout_s
-        self._runner: object | None = None
 
-    async def start(self) -> None:
-        # Import here so claw without the http transport doesn't require aiohttp.
-        from aiohttp import web
-
-        app = web.Application()
-        app.router.add_post("/voice/turn", self._handle_turn)
-        runner = web.AppRunner(app)
-        await runner.setup()
-        site = web.TCPSite(runner, self.bind_host, self.bind_port)
-        await site.start()
-        self._runner = runner
-        log.info(
-            "voice HTTP endpoint: listening on %s:%d (%d device(s): %s)",
-            self.bind_host, self.bind_port, len(self.devices),
-            ", ".join(sorted(self.devices)) or "(none)",
-        )
-
-    async def shutdown(self) -> None:
-        if self._runner is not None:
-            from aiohttp.web import AppRunner
-            assert isinstance(self._runner, AppRunner)
-            with suppress(Exception):
-                await self._runner.cleanup()
-            self._runner = None
+    def routes(self) -> list[tuple[str, str, object]]:
+        log.info("voice turn: %d device(s): %s", len(self.devices),
+                 ", ".join(sorted(self.devices)) or "(none)")
+        return [("POST", "/voice/turn", self._handle_turn)]
 
     async def _handle_turn(self, request):
         from aiohttp import web
@@ -219,7 +194,7 @@ class VoiceHttpServer:
             # Modality drives the speakable-reply hint — derived from the
             # endpoint's configured type, NOT asserted by the caller.
             modality=endpoint.type,
-            session_key="home",
+            session_key=device.session,
         )
 
         fut = self.reply_channel.expect(peer_id)
